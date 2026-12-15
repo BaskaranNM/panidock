@@ -126,6 +126,30 @@ pub fn sync_theme(pref: u8) {
     });
 }
 
+/// Keep File > Start at Login checked only while the login entry exists.
+pub fn sync_login(enabled: bool) {
+    LOGIN_ITEM.with(|l| {
+        if let Some(item) = l.borrow().as_ref() {
+            item.set_checked(enabled);
+        }
+    });
+}
+
+/// Whether the system is set to dark mode. The setting is global, so it is unaffected by the
+/// appearance chosen for this window.
+pub fn system_dark() -> bool {
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"AppleInterfaceStyle".as_ptr()];
+        let value: *mut AnyObject = msg_send![defaults, stringForKey: key];
+        if value.is_null() {
+            return false;
+        }
+        let text: *const c_char = msg_send![value, UTF8String];
+        !text.is_null() && CStr::from_ptr(text).to_bytes() == b"Dark"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +167,16 @@ mod tests {
     fn other_actions_have_no_accelerator() {
         use Action::*;
         for a in [
-            StartAll, StopAll, RestartAll, ThemeSystem, ThemeLight, ThemeDark, InstallSkill, RemoveSkill, CliHelp, About,
+            StartAll,
+            StopAll,
+            RestartAll,
+            ThemeSystem,
+            ThemeLight,
+            ThemeDark,
+            InstallSkill,
+            RemoveSkill,
+            CliHelp,
+            About,
         ] {
             assert!(accelerator(a).is_none(), "{a:?}");
         }
@@ -197,29 +230,5 @@ mod tests {
         // THEME_ITEMS is thread-local and only filled by `install`, so on a test thread it is empty.
         sync_theme(1);
         THEME_ITEMS.with(|t| assert!(t.borrow().is_empty()));
-    }
-}
-
-/// Keep File > Start at Login checked only while the login entry exists.
-pub fn sync_login(enabled: bool) {
-    LOGIN_ITEM.with(|l| {
-        if let Some(item) = l.borrow().as_ref() {
-            item.set_checked(enabled);
-        }
-    });
-}
-
-/// Whether the system is set to dark mode. The setting is global, so it is unaffected by the
-/// appearance chosen for this window.
-pub fn system_dark() -> bool {
-    unsafe {
-        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
-        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"AppleInterfaceStyle".as_ptr()];
-        let value: *mut AnyObject = msg_send![defaults, stringForKey: key];
-        if value.is_null() {
-            return false;
-        }
-        let text: *const c_char = msg_send![value, UTF8String];
-        !text.is_null() && CStr::from_ptr(text).to_bytes() == b"Dark"
     }
 }

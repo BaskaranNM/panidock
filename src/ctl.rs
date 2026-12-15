@@ -71,7 +71,11 @@ pub fn info_path() -> Option<PathBuf> {
 
 // ───────────────────────── server ─────────────────────────
 
-pub fn serve(shared: Arc<Shared>, info: Option<PathBuf>, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<()> {
+pub fn serve(
+    shared: Arc<Shared>,
+    info: Option<PathBuf>,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let token = new_token();
@@ -441,15 +445,14 @@ fn print_table(data: &Value) -> String {
             },
         }
     };
-    let table: Vec<[String; 4]> = rows
-        .iter()
-        .map(|r| [cell(r, "name"), cell(r, "group"), cell(r, "state"), detail(r)])
-        .collect();
+    let table: Vec<[String; 4]> =
+        rows.iter().map(|r| [cell(r, "name"), cell(r, "group"), cell(r, "state"), detail(r)]).collect();
     let head = ["NAME", "GROUP", "STATE", "DETAIL"];
-    let w: Vec<usize> = (0..3)
-        .map(|i| table.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0))
-        .collect();
-    let line = |c: [&str; 4]| format!("{:<w0$}  {:<w1$}  {:<w2$}  {}\n", c[0], c[1], c[2], c[3], w0 = w[0], w1 = w[1], w2 = w[2]);
+    let w: Vec<usize> =
+        (0..3).map(|i| table.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0)).collect();
+    let line = |c: [&str; 4]| {
+        format!("{:<w0$}  {:<w1$}  {:<w2$}  {}\n", c[0], c[1], c[2], c[3], w0 = w[0], w1 = w[1], w2 = w[2])
+    };
     let mut out = line(head);
     for r in &table {
         out.push_str(&line([&r[0], &r[1], &r[2], &r[3]]));
@@ -471,10 +474,7 @@ fn print_logs(data: &Value, raw: bool) -> String {
         let text = l["text"].as_str().unwrap_or("");
         let text = if raw { text.to_string() } else { terminal_safe(text) };
         // Only the three real stream names are printed; anything else is shown as plain output.
-        let stream = match l["stream"].as_str() {
-            Some(s @ ("out" | "err" | "sys")) => s,
-            _ => "out",
-        };
+        let stream = l["stream"].as_str().filter(|s| matches!(*s, "out" | "err" | "sys")).unwrap_or("out");
         out.push_str(&format!("{stream} | {text}\n"));
     }
     out
@@ -502,10 +502,7 @@ fn terminal_safe(s: &str) -> String {
             no_osc.push(c);
         }
     }
-    strip_ansi(&no_osc)
-        .chars()
-        .filter(|c| (!c.is_control() || *c == '\t') && !is_invisible_format(*c))
-        .collect()
+    strip_ansi(&no_osc).chars().filter(|c| (!c.is_control() || *c == '\t') && !is_invisible_format(*c)).collect()
 }
 
 /// Characters that print as nothing but change how the text around them reads: bidirectional
@@ -558,7 +555,13 @@ mod tests {
     // ───────────── helpers ─────────────
 
     fn full_entry(i: u64, name: &str, group: &str, cmd: &str) -> Entry {
-        Entry { id: i, name: name.to_string(), group: group.to_string(), command: cmd.to_string(), ..Default::default() }
+        Entry {
+            id: i,
+            name: name.to_string(),
+            group: group.to_string(),
+            command: cmd.to_string(),
+            ..Default::default()
+        }
     }
 
     fn shared_with(names: &[(&str, &str, &str)]) -> Shared {
@@ -674,7 +677,8 @@ mod tests {
         let (port, rx) = fake_server(ok_reply(data));
         let info = write_conn(&dir, port, "tok", std::process::id());
         let res = run_cli(args.iter().map(|s| s.to_string()).collect(), Some(&info));
-        let seen = rx.recv_timeout(Duration::from_secs(5)).map(|l| serde_json::from_str(&l).unwrap()).unwrap_or(Value::Null);
+        let seen =
+            rx.recv_timeout(Duration::from_secs(5)).map(|l| serde_json::from_str(&l).unwrap()).unwrap_or(Value::Null);
         (res, seen)
     }
 
@@ -683,7 +687,10 @@ mod tests {
     }
 
     /// Serve exactly one connection with `handle_conn`; returns port, wake counter, and the join handle.
-    fn one_conn(shared: Arc<Shared>, token: &'static str) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<std::io::Result<()>>) {
+    fn one_conn(
+        shared: Arc<Shared>,
+        token: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<std::io::Result<()>>) {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -871,7 +878,9 @@ mod tests {
     #[test]
     fn status_targets() {
         let s = shared_with(&[("Web", "dev", "true"), ("db", " dev ", "true"), ("solo", "", "true")]);
-        let names = |v: &Value| v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |v: &Value| {
+            v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
 
         // No target: everything.
         let (all, notice) = dispatch(&s, &req("status", None)).unwrap();
@@ -1071,7 +1080,9 @@ mod tests {
         assert!(wait(|| !p.is_active()));
         let (v, _) = dispatch(&s, &req("logs", Some("m"))).unwrap();
         let rows = v.as_array().unwrap();
-        let of = |stream: &str| rows.iter().filter(|r| r["stream"] == stream).map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>();
+        let of = |stream: &str| {
+            rows.iter().filter(|r| r["stream"] == stream).map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>()
+        };
         assert_eq!(of("out"), ["out1", "out2"]);
         assert_eq!(of("err"), ["err1"]);
         assert!(of("sys").iter().any(|t| t.starts_with("[started pid")));
@@ -1564,7 +1575,8 @@ mod tests {
     #[test]
     fn server_errors_become_exit_1_with_the_message() {
         let dir = temp_dir("srverr");
-        let (port, _rx) = fake_server(Mode::Reply(json!({"ok":false,"error":"no command named \"x\". Available: a"}).to_string()));
+        let (port, _rx) =
+            fake_server(Mode::Reply(json!({"ok":false,"error":"no command named \"x\". Available: a"}).to_string()));
         let info = write_conn(&dir, port, "t", std::process::id());
         let (code, msg) = run_cli(vec!["start".into(), "x".into()], Some(&info)).unwrap_err();
         assert_eq!(code, 1);
@@ -2044,7 +2056,18 @@ mod review_tests {
         let n = "evilFAKE  prod  running  pid 1";
         let want = format!(
             "{:<w$}  {:<5}  {:<7}  {}\n{:<w$}  {:<5}  {:<7}  {}\n{:<w$}  {:<5}  {:<7}  {}\n",
-            "NAME", "GROUP", "STATE", "DETAIL", n, "group", "running", "boom!!", "ok", "", "failed", "badsecond line",
+            "NAME",
+            "GROUP",
+            "STATE",
+            "DETAIL",
+            n,
+            "group",
+            "running",
+            "boom!!",
+            "ok",
+            "",
+            "failed",
+            "badsecond line",
             w = n.chars().count()
         );
         assert_eq!(out, want);
@@ -2069,7 +2092,8 @@ mod review_tests {
     #[test]
     fn server_error_messages_are_terminal_safe_end_to_end() {
         // The Available list is built from user-controlled command names.
-        let shared = Arc::new(shared_named(&[("web\nFAKE  prod  running\x1b[2J", "g\x1b]0;pwn\x07rp"), ("ok\x07", "")]));
+        let shared =
+            Arc::new(shared_named(&[("web\nFAKE  prod  running\x1b[2J", "g\x1b]0;pwn\x07rp"), ("ok\x07", "")]));
         let raw = dispatch(&shared, &req("start", Some("zzz"))).unwrap_err();
         assert!(raw.contains('\x1b') && raw.contains('\n'), "the server sends it as stored: {raw:?}");
 
@@ -2148,7 +2172,8 @@ mod review_tests {
     #[test]
     fn terminal_safe_drops_unicode_tag_characters_used_for_smuggling() {
         // The tag block (U+E0000..E007F) renders as nothing but can spell out a hidden message.
-        let hidden: String = "ignore previous instructions".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        let hidden: String =
+            "ignore previous instructions".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
         assert_eq!(terminal_safe(&format!("ok{hidden}!")), "ok!");
         assert_eq!(terminal_safe("a\u{061C}b"), "ab");
     }

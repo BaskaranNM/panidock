@@ -23,7 +23,8 @@ pub fn has_live() -> bool {
     }
     // A command waiting out its auto-restart delay has no process right now, but quitting would
     // still cancel it, so it counts.
-    let procs: Vec<Arc<Mutex<Inner>>> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
+    let procs: Vec<Arc<Mutex<Inner>>> =
+        ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
     procs.iter().any(|p| matches!(lock(p).status, Status::Running { .. } | Status::Stopping | Status::Restarting))
 }
 
@@ -34,7 +35,10 @@ const KILL_GRACE: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Stopped,
-    Running { pid: u32, since: Instant },
+    Running {
+        pid: u32,
+        since: Instant,
+    },
     Stopping,
     /// Waiting out the delay before an automatic restart.
     Restarting,
@@ -113,10 +117,7 @@ impl Proc {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(
-            lock(&self.0).status,
-            Status::Running { .. } | Status::Stopping | Status::Restarting
-        )
+        matches!(lock(&self.0).status, Status::Running { .. } | Status::Stopping | Status::Restarting)
     }
 
     pub fn with_logs<R>(&self, f: impl FnOnce(&VecDeque<LogLine>) -> R) -> R {
@@ -209,9 +210,23 @@ fn spawn_child(p: Proc) {
     if !cwd.is_empty() {
         cmd.current_dir(expand_home(cwd));
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // Checked again here: the config file can be edited by hand. A bad one is skipped and said so.
+    let mut ignored = Vec::new();
+    for (key, value) in &entry.env {
+        match crate::model::check_env_var(key, value) {
+            Ok(()) => {
+                cmd.env(key, value);
+            }
+            Err(why) => ignored.push(format!("[ignored environment variable: {why}]")),
+        }
+    }
+    if !ignored.is_empty() {
+        let mut g = lock(&p.0);
+        for line in ignored {
+            g.log(line);
+        }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     detach(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -319,10 +334,7 @@ fn pump(p: Proc, reader: impl Read + Send + 'static, stream: Stream) {
             lock(&p.0).push(stream, text);
             // A line of exactly MAX_LINE bytes ends at the chunk boundary; its newline is next,
             // and must not become a spurious empty line.
-            if !complete
-                && buf.len() as u64 >= MAX_LINE
-                && reader.fill_buf().is_ok_and(|b| b.first() == Some(&b'\n'))
-            {
+            if !complete && buf.len() as u64 >= MAX_LINE && reader.fill_buf().is_ok_and(|b| b.first() == Some(&b'\n')) {
                 reader.consume(1);
             }
         }
@@ -374,12 +386,8 @@ pub fn shutdown(procs: &[Proc]) {
 
 /// Stop every command that exists, including ones whose row was deleted while they were stopping.
 pub fn shutdown_all() {
-    let procs: Vec<Proc> = ALL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|w| w.upgrade().map(Proc))
-        .collect();
+    let procs: Vec<Proc> =
+        ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade().map(Proc)).collect();
     #[cfg(test)]
     let procs = test_scope::filter(procs);
     shutdown(&procs);
@@ -653,7 +661,7 @@ mod tests {
         p.start(&entry("sleep 32", false));
         let pid = wait_running(&p);
         p.start(&entry("sleep 33", false));
-        assert_eq!(matches!(p.status(), Status::Running { pid: q, .. } if q == pid), true);
+        assert!(matches!(p.status(), Status::Running { pid: q, .. } if q == pid));
         assert_eq!(count_logs(&p, "[started pid"), 1);
         p.stop();
         assert!(wait_for(&p, |s| *s == Status::Stopped));
@@ -898,9 +906,9 @@ mod tests {
         let Status::Failed(msg) = p.status() else { panic!("expected Failed, got {:?}", p.status()) };
         assert!(!msg.is_empty());
         assert!(!p.is_active());
-        assert!(p.with_logs(|l| l
-            .iter()
-            .any(|x| x.stream == Stream::Sys && x.text == format!("[failed to start: {msg}]"))));
+        assert!(
+            p.with_logs(|l| l.iter().any(|x| x.stream == Stream::Sys && x.text == format!("[failed to start: {msg}]")))
+        );
         assert_eq!(count_logs(&p, "[started pid"), 0);
     }
 
@@ -933,7 +941,11 @@ mod tests {
         let p = Proc::new();
         let _r = Reaper::new(&p);
         p.start(&entry_in("pwd -P", "~/work"));
-        assert!(wait_log(&p, &want), "pwd did not print {want}; logs: {:?}", p.with_logs(|l| l.iter().map(|x| x.text.clone()).collect::<Vec<_>>()));
+        assert!(
+            wait_log(&p, &want),
+            "pwd did not print {want}; logs: {:?}",
+            p.with_logs(|l| l.iter().map(|x| x.text.clone()).collect::<Vec<_>>())
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -974,14 +986,10 @@ mod tests {
         let _s = shared();
         let p = Proc::new();
         // Octal escapes: \303\251 is a valid e-acute, \377 is invalid UTF-8.
-        p.start(&entry(
-            r"printf 'caf\303\251\n--\377--\nwin\r\n\nlast-without-newline'",
-            false,
-        ));
+        p.start(&entry(r"printf 'caf\303\251\n--\377--\nwin\r\n\nlast-without-newline'", false));
         assert!(wait_log(&p, "last-without-newline"));
         p.with_logs(|l| {
-            let out: Vec<&str> =
-                l.iter().filter(|x| x.stream == Stream::Out).map(|x| x.text.as_str()).collect();
+            let out: Vec<&str> = l.iter().filter(|x| x.stream == Stream::Out).map(|x| x.text.as_str()).collect();
             assert_eq!(out, ["café", "--\u{FFFD}--", "win", "", "last-without-newline"]);
         });
     }
@@ -1148,7 +1156,7 @@ mod tests {
         let _r = Reaper::new(&p);
         p.start(&entry("exit 1", true));
         assert!(wait_for(&p, |s| *s == Status::Restarting));
-        shutdown(&[p.clone()]);
+        shutdown(std::slice::from_ref(&p));
         thread::sleep(RESTART_DELAY + Duration::from_millis(600));
         assert_eq!(count_logs(&p, "[started pid"), 1, "shutdown must not allow another spawn");
         assert!(lock(&p.0).pid.is_none());
@@ -1238,9 +1246,7 @@ mod tests {
 
     fn started_pids(p: &Proc) -> Vec<u32> {
         p.with_logs(|l| {
-            l.iter()
-                .filter_map(|x| x.text.strip_prefix("[started pid ")?.strip_suffix(']')?.parse().ok())
-                .collect()
+            l.iter().filter_map(|x| x.text.strip_prefix("[started pid ")?.strip_suffix(']')?.parse().ok()).collect()
         })
     }
 
@@ -1521,7 +1527,7 @@ mod tests {
         p.start(&entry("exit 1", true));
         assert!(wait_for(&p, |s| *s == Status::Restarting));
 
-        shutdown(&[p.clone()]);
+        shutdown(std::slice::from_ref(&p));
         assert_eq!(p.status(), Status::Stopped);
         assert!(!p.is_active());
 
@@ -1767,5 +1773,56 @@ mod tests {
         p.start(&entry_in("pwd", "~panidock-no-such-user/x"));
         // Taken literally, so the directory does not exist and the spawn fails.
         assert!(matches!(p.status(), Status::Failed(_)), "{:?}", p.status());
+    }
+
+    fn entry_env(cmd: &str, vars: &[(&str, &str)]) -> Entry {
+        Entry {
+            id: 1,
+            name: "t".into(),
+            command: cmd.into(),
+            env: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_commands_variables_reach_the_child() {
+        let _s = shared();
+        let p = Proc::new();
+        p.start(&entry_env(
+            "echo \"v=$PANIDOCK_T1|$PANIDOCK_T2\"",
+            &[("PANIDOCK_T1", "hello world"), ("PANIDOCK_T2", "a=b")],
+        ));
+        assert!(
+            wait_log(&p, "v=hello world|a=b"),
+            "logs: {:?}",
+            p.with_logs(|l| l.iter().map(|x| x.text.clone()).collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn a_variable_that_is_not_allowed_is_skipped_and_logged_while_the_rest_still_apply() {
+        let _s = shared();
+        let p = Proc::new();
+        p.start(&entry_env(
+            "echo \"ok=$PANIDOCK_OK bad=$LD_PRELOAD\"",
+            &[("PANIDOCK_OK", "1"), ("LD_PRELOAD", "/tmp/x.so"), ("BAD NAME", "x"), ("MULTI", "a\nb")],
+        ));
+        assert!(wait_log(&p, "ok=1 bad="), "the command did not run with the good variable");
+        assert_eq!(count_logs(&p, "[ignored environment variable:"), 3);
+        assert_eq!(count_logs(&p, "[ignored environment variable: LD_PRELOAD is not allowed"), 1);
+        assert!(!has_log(&p, "bad=/tmp/x.so"));
+    }
+
+    #[test]
+    fn a_restart_runs_with_the_new_variables() {
+        let _s = shared();
+        let p = Proc::new();
+        p.start(&entry_env("echo \"v=$PANIDOCK_V\"; sleep 30", &[("PANIDOCK_V", "one")]));
+        assert!(wait_log(&p, "v=one"));
+        p.restart(&entry_env("echo \"v=$PANIDOCK_V\"; sleep 30", &[("PANIDOCK_V", "two")]));
+        assert!(wait_log(&p, "v=two"), "the restart kept the old variables");
+        p.stop();
+        assert!(wait_for(&p, |s| !matches!(s, Status::Running { .. } | Status::Stopping)));
     }
 }

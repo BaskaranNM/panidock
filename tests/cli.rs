@@ -10,9 +10,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -269,18 +269,19 @@ fn list_aliases_and_empty_result() {
 #[test]
 fn every_option_is_forwarded() {
     let sb = Sandbox::new("opts");
-    let (o, seen) = against(
-        &sb,
-        &["logs", "-g", "dev", "--lines", "25", "--all", "--errors", "my", "web", "app"],
-        ok(json!([])),
-    );
+    let (o, seen) =
+        against(&sb, &["logs", "-g", "dev", "--lines", "25", "--all", "--errors", "my", "web", "app"], ok(json!([])));
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert_eq!(
         seen,
         json!({"token":"it-token","op":"logs","name":"my web app","group":"dev","all":true,"lines":25,"errors_only":true})
     );
     for op in ["start", "stop", "restart"] {
-        let (o, seen) = against(&sb, &[op, "web"], ok(json!([{"name":"web","group":"","state":"running","pid":1,"uptime_secs":0}])));
+        let (o, seen) = against(
+            &sb,
+            &[op, "web"],
+            ok(json!([{"name":"web","group":"","state":"running","pid":1,"uptime_secs":0}])),
+        );
         assert_eq!(code(&o), 0);
         assert_eq!(seen["op"], op);
         assert_eq!(seen["name"], "web");
@@ -503,11 +504,9 @@ fn login_on_status_off_manage_the_autostart_entry_without_a_running_app() {
 fn login_rejects_bad_arguments_with_exit_1_and_changes_nothing() {
     let sb = Sandbox::new("loginbad");
     let entry = login_entry(&sb);
-    for (args, got) in [
-        (&["login", "maybe"][..], "maybe"),
-        (&["login", "on", "now"], "on"),
-        (&["login", "status", "x"], "status"),
-    ] {
+    for (args, got) in
+        [(&["login", "maybe"][..], "maybe"), (&["login", "on", "now"], "on"), (&["login", "status", "x"], "status")]
+    {
         let o = sb.run(args);
         assert_eq!(code(&o), 1, "{args:?}");
         assert_eq!(out(&o), "");
@@ -540,7 +539,9 @@ fn hostile_names_and_log_lines_cannot_drive_the_terminal() {
     assert_eq!(s.lines().count(), 2, "{s:?}");
     assert!(s.contains("webFAKE  prod  running"));
 
-    let reply = Some(json!({"ok": false, "error": "no command named \"x\". Available: a\x1b]0;pwn\x07b\n\x1b[2Jc"}).to_string());
+    let reply = Some(
+        json!({"ok": false, "error": "no command named \"x\". Available: a\x1b]0;pwn\x07b\n\x1b[2Jc"}).to_string(),
+    );
     let (o, _) = against(&sb, &["start", "x"], reply);
     assert_eq!(code(&o), 1);
     assert_eq!(err(&o), "panidock: no command named \"x\". Available: abc\n");

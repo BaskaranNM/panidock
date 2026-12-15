@@ -13,6 +13,7 @@ pub enum Action {
     StartAll,
     StopAll,
     RestartAll,
+    EditEnv,
     ThemeSystem,
     ThemeLight,
     ThemeDark,
@@ -31,34 +32,42 @@ pub enum Item {
 use Action::*;
 
 pub const MENUS: &[(&str, &[Item])] = &[
-    ("File", &[
-        Item::Act(NewCommand, "New Command…"),
-        Item::Sep,
-        Item::Act(Import, "Import Commands…"),
-        Item::Act(ExportAll, "Export All…"),
-        Item::Sep,
-        Item::Act(ToggleLogin, "Start at Login"),
-        Item::Sep,
-        Item::Act(Quit, "Quit Panidock"),
-    ]),
-    ("View", &[
-        Item::Act(ThemeSystem, "Theme: Match System"),
-        Item::Act(ThemeLight, "Theme: Light"),
-        Item::Act(ThemeDark, "Theme: Dark"),
-    ]),
-    ("Commands", &[
-        Item::Act(StartAll, "Start All"),
-        Item::Act(StopAll, "Stop All"),
-        Item::Act(RestartAll, "Restart All"),
-    ]),
-    ("Agent", &[
-        Item::Act(InstallSkill, "Install Claude Code Skill"),
-        Item::Act(RemoveSkill, "Remove Claude Code Skill"),
-    ]),
-    ("Help", &[
-        Item::Act(CliHelp, "Command-Line Usage…"),
-        Item::Act(About, "About Panidock"),
-    ]),
+    (
+        "File",
+        &[
+            Item::Act(NewCommand, "New Command…"),
+            Item::Sep,
+            Item::Act(Import, "Import Commands…"),
+            Item::Act(ExportAll, "Export All…"),
+            Item::Sep,
+            Item::Act(ToggleLogin, "Start at Login"),
+            Item::Sep,
+            Item::Act(Quit, "Quit Panidock"),
+        ],
+    ),
+    (
+        "View",
+        &[
+            Item::Act(ThemeSystem, "Theme: Match System"),
+            Item::Act(ThemeLight, "Theme: Light"),
+            Item::Act(ThemeDark, "Theme: Dark"),
+        ],
+    ),
+    (
+        "Commands",
+        &[
+            Item::Act(StartAll, "Start All"),
+            Item::Act(StopAll, "Stop All"),
+            Item::Act(RestartAll, "Restart All"),
+            Item::Sep,
+            Item::Act(EditEnv, "Environment Variables…"),
+        ],
+    ),
+    (
+        "Agent",
+        &[Item::Act(InstallSkill, "Install Claude Code Skill"), Item::Act(RemoveSkill, "Remove Claude Code Skill")],
+    ),
+    ("Help", &[Item::Act(CliHelp, "Command-Line Usage…"), Item::Act(About, "About Panidock")]),
 ];
 
 impl Action {
@@ -72,6 +81,7 @@ impl Action {
             StartAll => "start-all",
             StopAll => "stop-all",
             RestartAll => "restart-all",
+            EditEnv => "edit-env",
             ThemeSystem => "theme-system",
             ThemeLight => "theme-light",
             ThemeDark => "theme-dark",
@@ -118,9 +128,23 @@ mod tests {
     use crate::testutil::lock;
     use std::collections::HashSet;
 
-    const ALL: [Action; 15] = [
-        NewCommand, Import, ExportAll, ToggleLogin, StartAll, StopAll, RestartAll, ThemeSystem, ThemeLight, ThemeDark,
-        InstallSkill, RemoveSkill, CliHelp, About, Quit,
+    const ALL: [Action; 16] = [
+        NewCommand,
+        Import,
+        ExportAll,
+        ToggleLogin,
+        StartAll,
+        StopAll,
+        RestartAll,
+        EditEnv,
+        ThemeSystem,
+        ThemeLight,
+        ThemeDark,
+        InstallSkill,
+        RemoveSkill,
+        CliHelp,
+        About,
+        Quit,
     ];
 
     fn menu_actions() -> Vec<Action> {

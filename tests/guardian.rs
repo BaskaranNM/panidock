@@ -185,11 +185,7 @@ fn ignores_garbage_lines_and_already_finished_groups() {
     let mut g = Guardian::spawn();
 
     // A group that has fully exited (and been reaped) before it is registered.
-    let mut finished = Command::new("/bin/sh")
-        .args(["-c", "exit 0"])
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let mut finished = Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().unwrap();
     let finished_pid = finished.id();
     finished.wait().unwrap();
 
@@ -263,11 +259,7 @@ fn a_steady_stream_of_registrations_does_not_break_pruning_or_cleanup() {
     // A registered group that has fully exited: the guardian must forget it, not signal a
     // recycled id. (Recycling cannot be provoked deterministically; this drives the timed prune
     // path with no idle gap and checks nothing unrelated is signalled.)
-    let mut finished = Command::new("/bin/sh")
-        .args(["-c", "exit 0"])
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let mut finished = Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().unwrap();
     let finished_pid = finished.id();
     finished.wait().unwrap();
 

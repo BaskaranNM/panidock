@@ -5,14 +5,14 @@ mod agent;
 mod ansi;
 mod core;
 mod ctl;
-mod gui;
 mod guard;
+mod gui;
 mod login;
 #[cfg(target_os = "macos")]
 mod macmenu;
-mod menu;
 #[cfg(target_os = "macos")]
 mod macquit;
+mod menu;
 mod model;
 mod runner;
 #[cfg(test)]

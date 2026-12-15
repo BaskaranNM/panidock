@@ -9,6 +9,8 @@ allowed-tools: Bash(panidock status:*), Bash(panidock logs:*)
 
 `panidock` controls the user's running Panidock app. The user sees every change you make in
 its window. You can only act on commands already saved in the app; you cannot add or edit them.
+Environment variables are set in the app and are never shown to you; do not ask the user to paste
+secrets into a command line to pass them.
 
 Read-only calls are pre-approved by this skill. `start`, `stop` and `restart` are not, so the
 session's normal permission prompt applies to them.

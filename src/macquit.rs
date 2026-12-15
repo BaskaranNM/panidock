@@ -40,8 +40,7 @@ pub fn install(wake: impl Fn() + Send + Sync + 'static) {
         }
         let cls: *mut AnyObject = msg_send![delegate, class];
         let imp: unsafe extern "C-unwind" fn() = std::mem::transmute(should_terminate as *const ());
-        // `Sel` is a transparent wrapper around the runtime's selector pointer.
-        let selector = std::mem::transmute(sel!(applicationShouldTerminate:));
+        let selector = sel!(applicationShouldTerminate:);
         let added = objc2::ffi::class_addMethod(cls.cast(), selector, imp, c"Q@:@".as_ptr() as *const c_char);
         // Not added when the delegate already implements it; then Cmd-Q is not intercepted.
         if !added.as_bool() {
@@ -104,7 +103,7 @@ mod tests {
         // A short-lived child, stopped again before the test ends.
         let p = Proc::new();
         p.start(&Entry { name: "t".into(), command: "sleep 20".into(), ..Default::default() });
-        assert!(wait(Duration::from_secs(10), || crate::runner::has_live()), "child never registered");
+        assert!(wait(Duration::from_secs(10), crate::runner::has_live), "child never registered");
 
         // The wake-up goes to a no-op rather than a window.
         let _ = WAKE.set(Box::new(|| {}));

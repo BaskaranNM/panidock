@@ -4,7 +4,7 @@
 use crate::agent;
 use crate::ctl;
 use crate::menu::Action;
-use crate::model::{Config, Entry};
+use crate::model::{Config, Entry, env_text, parse_env};
 use crate::runner::{Proc, Status};
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,6 +29,33 @@ pub enum Effect {
 pub struct Editing {
     pub entry: Entry,
     pub is_new: bool,
+    /// The command's own variables as typed: `KEY=value` lines.
+    pub env_text: String,
+    /// Why the draft cannot be saved yet.
+    pub error: Option<String>,
+}
+
+impl Editing {
+    pub fn new(entry: Entry, is_new: bool) -> Self {
+        let env_text = env_text(&entry.env);
+        Editing { entry, is_new, env_text, error: None }
+    }
+}
+
+/// Whose variables the environment dialog edits.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EnvScope {
+    /// Every command.
+    All,
+    /// Every command in this group ("" is the ungrouped bucket).
+    Group(String),
+}
+
+/// The environment dialog's draft.
+pub struct EnvEdit {
+    pub scope: EnvScope,
+    pub text: String,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +76,8 @@ pub enum Act {
     Edit(usize),
     Delete(usize),
     Group(GroupAct, String),
+    /// Open the environment dialog for a group.
+    GroupEnv(String),
     /// Collapse or expand a group.
     Toggle(String),
     RenameGroup(String),
@@ -98,6 +127,7 @@ pub struct Core {
     pub procs: Vec<Proc>,
     pub selected: Option<usize>,
     pub editing: Option<Editing>,
+    pub env_edit: Option<EnvEdit>,
     pub confirm_delete: Option<usize>,
     pub collapsed: HashSet<String>,
     pub renaming: Option<(String, String)>,
@@ -118,9 +148,9 @@ impl Core {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let mut config = Config::load();
         let procs: Vec<Proc> = config.entries.iter().map(|_| Proc::new()).collect();
-        for (e, p) in config.entries.iter().zip(&procs) {
-            if e.autostart {
-                p.start(e);
+        for (i, p) in procs.iter().enumerate() {
+            if config.entries[i].autostart {
+                p.start(&config.effective(i));
             }
         }
         let shared = Arc::new(ctl::Shared::default());
@@ -159,6 +189,7 @@ impl Core {
             procs,
             selected,
             editing: None,
+            env_edit: None,
             confirm_delete: None,
             collapsed: HashSet::new(),
             renaming: None,
@@ -166,7 +197,17 @@ impl Core {
     }
 
     pub fn commit_edit(&mut self) {
-        let Some(Editing { mut entry, is_new }) = self.editing.take() else { return };
+        let Some(mut draft) = self.editing.take() else { return };
+        match parse_env(&draft.env_text) {
+            Ok(env) => draft.entry.env = env,
+            Err(e) => {
+                // Stay in the editor so nothing typed is lost.
+                draft.error = Some(e);
+                self.editing = Some(draft);
+                return;
+            }
+        }
+        let Editing { mut entry, is_new, .. } = draft;
         entry.name = crate::model::clean_label(&entry.name);
         entry.group = crate::model::clean_label(&entry.group);
         // An entry moved into a collapsed group would otherwise vanish from the list.
@@ -182,6 +223,7 @@ impl Core {
         } else if let Some(slot) = self.config.entries.iter_mut().find(|e| e.id == entry.id) {
             *slot = entry;
         }
+        self.config.prune_group_env();
         self.config.save();
         self.publish_entries();
     }
@@ -199,7 +241,9 @@ impl Core {
     /// edit and the next frame must not run the old command or a deleted entry.
     pub fn publish_entries(&self) {
         *self.shared.entries.lock().unwrap_or_else(|e| e.into_inner()) =
-            self.config.entries.iter().cloned().zip(self.procs.iter().cloned()).collect();
+            (0..self.config.entries.len().min(self.procs.len()))
+                .map(|i| (self.config.effective(i), self.procs[i].clone()))
+                .collect();
     }
 
     pub fn say(&mut self, msg: impl Into<String>) {
@@ -224,21 +268,22 @@ impl Core {
 
     pub fn group_apply(&mut self, group: &str, act: GroupAct) {
         for i in self.group_indices(group) {
-            let e = &self.config.entries[i];
+            let e = self.config.effective(i);
             match act {
-                GroupAct::Start => self.procs[i].start(e),
+                GroupAct::Start => self.procs[i].start(&e),
                 GroupAct::Stop => self.procs[i].stop(),
-                GroupAct::Restart => self.procs[i].restart(e),
+                GroupAct::Restart => self.procs[i].restart(&e),
             }
         }
     }
 
     pub fn all_apply(&mut self, act: GroupAct) {
-        for (e, pr) in self.config.entries.iter().zip(&self.procs) {
+        for (i, pr) in self.procs.iter().enumerate() {
+            let e = self.config.effective(i);
             match act {
-                GroupAct::Start => pr.start(e),
+                GroupAct::Start => pr.start(&e),
                 GroupAct::Stop => pr.stop(),
-                GroupAct::Restart => pr.restart(e),
+                GroupAct::Restart => pr.restart(&e),
             }
         }
     }
@@ -249,8 +294,10 @@ impl Core {
             e.group = new.clone();
         }
         if self.collapsed.remove(old) {
-            self.collapsed.insert(new);
+            self.collapsed.insert(new.clone());
         }
+        self.config.rename_group_env(old, &new);
+        self.config.prune_group_env();
         self.config.save();
         self.publish_entries();
     }
@@ -284,16 +331,16 @@ impl Core {
     }
 
     pub fn export_to(&mut self, path: &Path, group: Option<&str>) {
-        let entries: Vec<&Entry> = self
-            .config
-            .entries
-            .iter()
-            .filter(|e| group.is_none_or(|g| e.group.trim() == g))
-            .collect();
+        let entries: Vec<&Entry> =
+            self.config.entries.iter().filter(|e| group.is_none_or(|g| e.group.trim() == g)).collect();
         let count = entries.len();
+        let has_env = entries.iter().any(|e| !e.env.is_empty());
         let json = crate::model::export_json(entries);
         match std::fs::write(path, json) {
-            Ok(()) => self.say(format!("Exported {count} to {}", path.display())),
+            Ok(()) => {
+                let note = if has_env { "; includes the commands' own environment variables" } else { "" };
+                self.say(format!("Exported {count} to {}{note}", path.display()))
+            }
             Err(e) => self.say(format!("Export failed: {e}")),
         }
     }
@@ -312,16 +359,19 @@ impl Core {
             Ok(v) => v,
             Err(e) => return self.say(format!("Import failed: {e}")),
         };
-        let (mut added, mut skipped) = (0, 0);
+        let (mut added, mut skipped, mut with_env) = (0, 0, 0);
         for mut e in incoming {
-            let dup = self.config.entries.iter().any(|x| {
-                x.name == e.name && x.command == e.command && x.cwd == e.cwd && x.group.trim() == e.group
-            });
+            let dup = self
+                .config
+                .entries
+                .iter()
+                .any(|x| x.name == e.name && x.command == e.command && x.cwd == e.cwd && x.group.trim() == e.group);
             if dup {
                 skipped += 1;
                 continue;
             }
             e.id = self.config.new_id();
+            with_env += usize::from(!e.env.is_empty());
             self.config.entries.push(e);
             self.procs.push(Proc::new());
             added += 1;
@@ -336,6 +386,9 @@ impl Core {
             // Imported commands never start by themselves; say so, so it is not a surprise.
             msg.push_str(&format!("; start-on-open and auto-restart are off for {cleared}"));
         }
+        if with_env > 0 {
+            msg.push_str(&format!("; {with_env} set environment variables, check them before starting"));
+        }
         self.say(msg);
     }
 
@@ -348,8 +401,44 @@ impl Core {
             Some(s) if s >= idx => Some(s.saturating_sub(1).min(self.config.entries.len() - 1)),
             other => other,
         };
+        self.config.prune_group_env();
         self.config.save();
         self.publish_entries();
+    }
+
+    /// Open the environment dialog with the current variables of `scope`.
+    pub fn open_env(&mut self, scope: EnvScope) {
+        let current = match &scope {
+            EnvScope::All => Some(&self.config.env),
+            EnvScope::Group(g) => self.config.group_env.get(g),
+        };
+        let text = current.map(env_text).unwrap_or_default();
+        self.env_edit = Some(EnvEdit { scope, text, error: None });
+    }
+
+    /// Store the dialog's variables. Stays open with the reason when the text is not valid.
+    pub fn save_env(&mut self) {
+        let Some(mut draft) = self.env_edit.take() else { return };
+        let env = match parse_env(&draft.text) {
+            Ok(env) => env,
+            Err(e) => {
+                draft.error = Some(e);
+                self.env_edit = Some(draft);
+                return;
+            }
+        };
+        match draft.scope {
+            EnvScope::All => self.config.env = env,
+            EnvScope::Group(g) => self.config.set_group_env(&g, env),
+        }
+        self.config.save();
+        self.publish_entries();
+        let tail = if self.any_active() { "; running commands pick it up when they restart" } else { "" };
+        self.say(format!("Environment saved{tail}"));
+    }
+
+    pub fn cancel_env(&mut self) {
+        self.env_edit = None;
     }
 
     /// Carry out one click from the command list.
@@ -358,15 +447,15 @@ impl Core {
             Act::Select(i) if i < self.procs.len() => self.selected = Some(i),
             Act::Start(i) if i < self.procs.len() => {
                 self.selected = Some(i);
-                self.procs[i].start(&self.config.entries[i]);
+                self.procs[i].start(&self.config.effective(i));
             }
             Act::Stop(i) if i < self.procs.len() => self.procs[i].stop(),
             Act::Restart(i) if i < self.procs.len() => {
                 self.selected = Some(i);
-                self.procs[i].restart(&self.config.entries[i]);
+                self.procs[i].restart(&self.config.effective(i));
             }
             Act::Edit(i) if i < self.procs.len() => {
-                self.editing = Some(Editing { entry: self.config.entries[i].clone(), is_new: false });
+                self.editing = Some(Editing::new(self.config.entries[i].clone(), false));
             }
             Act::Delete(i) if i < self.procs.len() => self.confirm_delete = Some(i),
             Act::Select(_) | Act::Start(_) | Act::Stop(_) | Act::Restart(_) | Act::Edit(_) | Act::Delete(_) => {}
@@ -378,8 +467,10 @@ impl Core {
             }
             Act::RenameGroup(g) => self.renaming = Some((g.clone(), g)),
             Act::AddTo(g) => {
-                self.editing = Some(Editing { entry: Entry { group: g, ..Default::default() }, is_new: true });
+                self.editing = Some(Editing::new(Entry { group: g, ..Default::default() }, true));
             }
+            Act::GroupEnv(g) if self.env_edit.is_none() => self.open_env(EnvScope::Group(g)),
+            Act::GroupEnv(_) => {}
             Act::ExportGroup(g) => self.export(Some(&g)),
         }
     }
@@ -389,9 +480,9 @@ impl Core {
         let mut effects = Vec::new();
         match action {
             // One editor at a time: a second "new" must not throw away what is being typed.
-            Action::NewCommand if self.editing.is_none() => {
-                self.editing = Some(Editing { entry: Entry::default(), is_new: true })
-            }
+            Action::NewCommand if self.editing.is_none() => self.editing = Some(Editing::new(Entry::default(), true)),
+            Action::EditEnv if self.env_edit.is_none() => self.open_env(EnvScope::All),
+            Action::EditEnv => {}
             Action::NewCommand => {}
             Action::ToggleLogin => {
                 let (enabled, msg) = crate::login::toggle();
@@ -662,7 +753,10 @@ mod tests {
     fn rename_group_renames_entries_and_moves_collapsed_state() {
         let dir = temp_dir("rename");
         let store = dir.join("c.json");
-        let mut app = Core::for_test(cfg(vec![ent("a", "x", "old"), ent("b", "x", " old "), ent("c", "x", "other"), ent("d", "x", "")]).with_store(store.clone()));
+        let mut app = Core::for_test(
+            cfg(vec![ent("a", "x", "old"), ent("b", "x", " old "), ent("c", "x", "other"), ent("d", "x", "")])
+                .with_store(store.clone()),
+        );
         app.collapsed.insert("old".into());
         app.collapsed.insert("other".into());
 
@@ -698,10 +792,15 @@ mod tests {
         let dir = temp_dir("commit-new");
         let store = dir.join("c.json");
         let mut app = Core::for_test(cfg(vec![ent("a", "x", "")]).with_store(store.clone()));
-        app.editing = Some(Editing {
-            entry: Entry { name: "  tunnel  ".into(), command: "ssh -N host".into(), group: "  db ".into(), ..Default::default() },
-            is_new: true,
-        });
+        app.editing = Some(Editing::new(
+            Entry {
+                name: "  tunnel  ".into(),
+                command: "ssh -N host".into(),
+                group: "  db ".into(),
+                ..Default::default()
+            },
+            true,
+        ));
         app.commit_edit();
         assert!(app.editing.is_none());
         assert_eq!(app.config.entries.len(), 2);
@@ -718,13 +817,13 @@ mod tests {
     #[test]
     fn commit_edit_derives_a_blank_name_from_the_command() {
         let mut app = app_of(vec![]);
-        app.editing = Some(Editing { entry: ent("   ", "  npm run dev --port 3000", ""), is_new: true });
+        app.editing = Some(Editing::new(ent("   ", "  npm run dev --port 3000", ""), true));
         app.commit_edit();
         assert_eq!(names(&app), vec!["npm"]);
         assert_eq!(app.selected, Some(0));
 
         // a command with nothing to take a word from falls back to a literal
-        app.editing = Some(Editing { entry: ent("", "   ", ""), is_new: true });
+        app.editing = Some(Editing::new(ent("", "   ", ""), true));
         app.commit_edit();
         assert_eq!(names(&app), vec!["npm", "command"]);
     }
@@ -737,7 +836,7 @@ mod tests {
         changed.name = " renamed ".into();
         changed.command = "two --flag".into();
         changed.group = " g ".into();
-        app.editing = Some(Editing { entry: changed, is_new: false });
+        app.editing = Some(Editing::new(changed, false));
         app.commit_edit();
         assert_eq!(app.config.entries.len(), 3);
         assert_eq!(app.procs.len(), 3);
@@ -753,7 +852,7 @@ mod tests {
         app.commit_edit(); // nothing being edited
         assert_eq!(app.config.entries.len(), 1);
         // the entry vanished while the dialog was open (id no longer present)
-        app.editing = Some(Editing { entry: Entry { id: 99, ..ent("ghost", "boo", "") }, is_new: false });
+        app.editing = Some(Editing::new(Entry { id: 99, ..ent("ghost", "boo", "") }, false));
         app.commit_edit();
         assert_eq!(names(&app), vec!["a"]);
         assert!(app.editing.is_none());
@@ -769,8 +868,8 @@ mod tests {
             (4, Some(3), 1, Some(2)), // an earlier row deleted -> still the same entry
             (4, Some(1), 3, Some(1)), // a later row deleted -> unchanged
             (4, Some(0), 2, Some(0)),
-            (4, None, 1, None),       // nothing selected stays so
-            (1, Some(0), 0, None),    // the only entry
+            (4, None, 1, None),    // nothing selected stays so
+            (1, Some(0), 0, None), // the only entry
             (1, None, 0, None),
         ];
         for (n, before, del, after) in cases {
@@ -793,7 +892,8 @@ mod tests {
     fn delete_stops_the_command_and_persists() {
         let dir = temp_dir("delete");
         let store = dir.join("c.json");
-        let mut h = H::new(Core::for_test(cfg(vec![ent("a", "sleep 30", ""), ent("b", "x", "")]).with_store(store.clone())));
+        let mut h =
+            H::new(Core::for_test(cfg(vec![ent("a", "sleep 30", ""), ent("b", "x", "")]).with_store(store.clone())));
         h.app.procs[0].start(&h.app.config.entries[0]);
         let doomed = h.app.procs[0].clone();
         assert!(running(&doomed.status()));
@@ -811,7 +911,12 @@ mod tests {
     }
 
     fn sample() -> Core {
-        app_of(vec![ent("a", "cmd a", "web"), ent("b", "cmd b", " web "), ent("c", "cmd c", "db"), ent("d", "cmd d", "")])
+        app_of(vec![
+            ent("a", "cmd a", "web"),
+            ent("b", "cmd b", " web "),
+            ent("c", "cmd c", "db"),
+            ent("d", "cmd d", ""),
+        ])
     }
 
     fn read_export(path: &Path) -> Vec<Entry> {
@@ -1307,5 +1412,246 @@ mod tests {
             assert_eq!(app.config.theme, want);
             assert_eq!(Config::load_from([store.clone()]).theme, want, "persisted");
         }
+    }
+
+    fn envmap(pairs: &[(&str, &str)]) -> crate::model::Env {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn wait_text(p: &Proc, text: &str) {
+        for _ in 0..200 {
+            if p.with_logs(|l| l.iter().any(|x| x.text == text)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("never saw {text:?}: {:?}", p.with_logs(|l| l.iter().map(|x| x.text.clone()).collect::<Vec<_>>()));
+    }
+
+    const SHOW: &str = "echo \"g=$PANIDOCK_G s=$PANIDOCK_S o=$PANIDOCK_O\"";
+
+    fn env_app() -> Core {
+        let mut c = cfg(vec![ent("a", SHOW, "web"), ent("b", SHOW, "web"), ent("c", SHOW, "")]);
+        c.env = envmap(&[("PANIDOCK_G", "all"), ("PANIDOCK_S", "all"), ("PANIDOCK_O", "all")]);
+        c.group_env.insert("web".into(), envmap(&[("PANIDOCK_S", "web"), ("PANIDOCK_O", "web")]));
+        c.entries[0].env = envmap(&[("PANIDOCK_O", "own")]);
+        Core::for_test(c)
+    }
+
+    #[test]
+    fn every_way_of_starting_a_command_passes_the_merged_environment() {
+        let _g = lock();
+        let mut app = env_app();
+
+        app.act(Act::Start(0));
+        wait_text(&app.procs[0], "g=all s=web o=own");
+
+        app.act(Act::Group(GroupAct::Start, "web".into()));
+        wait_text(&app.procs[1], "g=all s=web o=web");
+
+        app.all_apply(GroupAct::Start);
+        wait_text(&app.procs[2], "g=all s=all o=all");
+
+        // Restart re-reads the settings: change a group value, restart one command.
+        app.config.set_group_env("web", envmap(&[("PANIDOCK_S", "changed")]));
+        app.procs[1].stop();
+        wait_for(&app.procs[1], |s| !matches!(s, Status::Running { .. } | Status::Stopping));
+        app.act(Act::Restart(1));
+        wait_text(&app.procs[1], "g=all s=changed o=all");
+
+        app.act(Act::Group(GroupAct::Restart, "web".into()));
+        wait_text(&app.procs[0], "g=all s=changed o=own");
+        runner::shutdown(&app.procs);
+    }
+
+    #[test]
+    fn the_control_channel_sees_the_merged_environment_and_never_the_stored_one() {
+        let app = env_app();
+        app.publish_entries();
+        let shared = app.shared.entries.lock().unwrap();
+        assert_eq!(shared[0].0.env, envmap(&[("PANIDOCK_G", "all"), ("PANIDOCK_S", "web"), ("PANIDOCK_O", "own")]));
+        assert_eq!(shared[2].0.env["PANIDOCK_S"], "all");
+        drop(shared);
+        assert_eq!(app.config.entries[0].env, envmap(&[("PANIDOCK_O", "own")]), "the stored entry is untouched");
+    }
+
+    #[test]
+    fn the_editor_starts_with_the_commands_variables_as_text() {
+        let mut e = ent("a", "ls", "");
+        e.env = envmap(&[("B", "2"), ("A", "1")]);
+        let draft = Editing::new(e, false);
+        assert_eq!(draft.env_text, "A=1\nB=2");
+        assert!(draft.error.is_none());
+        assert_eq!(Editing::new(Entry::default(), true).env_text, "");
+    }
+
+    #[test]
+    fn saving_the_editor_stores_the_parsed_variables() {
+        let mut app = app_of(vec![ent("a", "ls", "")]);
+        let mut draft = Editing::new(ent("new", "make", ""), true);
+        draft.env_text = "# comment\nexport TOKEN = abc \nMODE=\"fast run\"".into();
+        app.editing = Some(draft);
+        app.commit_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.config.entries[1].env, envmap(&[("TOKEN", "abc"), ("MODE", "fast run")]));
+
+        // Editing it again and clearing the text clears the variables.
+        app.act(Act::Edit(1));
+        assert_eq!(app.editing.as_ref().unwrap().env_text, env_text(&app.config.entries[1].env));
+        app.editing.as_mut().unwrap().env_text = "  \n".into();
+        app.commit_edit();
+        assert!(app.config.entries[1].env.is_empty());
+    }
+
+    #[test]
+    fn a_bad_variable_keeps_the_editor_open_with_the_reason_and_the_draft() {
+        let mut app = app_of(vec![]);
+        let mut draft = Editing::new(ent("x", "ls", ""), true);
+        draft.env_text = "FINE=1\nLD_PRELOAD=/tmp/x.so".into();
+        app.editing = Some(draft);
+        app.commit_edit();
+        let kept = app.editing.as_ref().expect("still open");
+        assert!(kept.error.as_deref().unwrap().contains("line 2: LD_PRELOAD is not allowed"));
+        assert_eq!(kept.env_text, "FINE=1\nLD_PRELOAD=/tmp/x.so");
+        assert!(app.config.entries.is_empty());
+
+        // Fixing the text saves it and the old error does not linger.
+        app.editing.as_mut().unwrap().env_text = "FINE=1".into();
+        app.commit_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.config.entries[0].env, envmap(&[("FINE", "1")]));
+    }
+
+    #[test]
+    fn the_environment_dialog_edits_global_and_group_variables() {
+        let mut app = sample();
+        app.config.env = envmap(&[("G", "1")]);
+        app.dispatch(Action::EditEnv);
+        let draft = app.env_edit.as_ref().unwrap();
+        assert_eq!((draft.scope.clone(), draft.text.as_str()), (EnvScope::All, "G=1"));
+
+        // A second request does not throw the open draft away.
+        app.env_edit.as_mut().unwrap().text = "G=1\nH=2".into();
+        app.dispatch(Action::EditEnv);
+        app.act(Act::GroupEnv("web".into()));
+        assert_eq!(app.env_edit.as_ref().unwrap().scope, EnvScope::All);
+        assert_eq!(app.env_edit.as_ref().unwrap().text, "G=1\nH=2");
+
+        app.save_env();
+        assert!(app.env_edit.is_none());
+        assert_eq!(app.config.env, envmap(&[("G", "1"), ("H", "2")]));
+        assert_eq!(app.notice.as_ref().unwrap().0, "Environment saved");
+
+        app.act(Act::GroupEnv("web".into()));
+        assert_eq!(app.env_edit.as_ref().unwrap().scope, EnvScope::Group("web".into()));
+        assert_eq!(app.env_edit.as_ref().unwrap().text, "");
+        app.env_edit.as_mut().unwrap().text = "W=1".into();
+        app.save_env();
+        assert_eq!(app.config.group_env["web"], envmap(&[("W", "1")]));
+
+        // Emptying the text removes the group's entry.
+        app.act(Act::GroupEnv("web".into()));
+        app.env_edit.as_mut().unwrap().text = "".into();
+        app.save_env();
+        assert!(app.config.group_env.is_empty());
+    }
+
+    #[test]
+    fn the_environment_dialog_stays_open_on_a_mistake_and_cancel_discards() {
+        let mut app = sample();
+        app.dispatch(Action::EditEnv);
+        app.env_edit.as_mut().unwrap().text = "NOPE".into();
+        app.save_env();
+        let kept = app.env_edit.as_ref().unwrap();
+        assert_eq!(kept.error.as_deref(), Some("line 1: expected KEY=value"));
+        assert!(app.config.env.is_empty());
+        app.cancel_env();
+        assert!(app.env_edit.is_none());
+        // Saving with nothing open is a no-op.
+        app.save_env();
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn saving_the_environment_says_when_running_commands_need_a_restart() {
+        let _g = lock();
+        let mut app = app_of(vec![ent("a", "sleep 30", "")]);
+        app.act(Act::Start(0));
+        wait_for(&app.procs[0], running);
+        app.dispatch(Action::EditEnv);
+        app.env_edit.as_mut().unwrap().text = "A=1".into();
+        app.save_env();
+        assert_eq!(app.notice.as_ref().unwrap().0, "Environment saved; running commands pick it up when they restart");
+        runner::shutdown(&app.procs);
+    }
+
+    #[test]
+    fn group_variables_follow_a_rename_and_vanish_with_the_last_command() {
+        let mut app = sample();
+        app.config.group_env.insert("web".into(), envmap(&[("W", "1")]));
+        app.config.group_env.insert("db".into(), envmap(&[("D", "1")]));
+        app.rename_group("web", "site");
+        assert_eq!(app.config.group_env["site"], envmap(&[("W", "1")]));
+        assert!(!app.config.group_env.contains_key("web"));
+
+        // Deleting the only command of "db" drops its variables.
+        app.delete(2);
+        assert!(!app.config.group_env.contains_key("db"));
+
+        // Moving the last command out of "site" in the editor does too.
+        app.act(Act::Edit(0));
+        app.editing.as_mut().unwrap().entry.group = "other".into();
+        app.commit_edit();
+        app.act(Act::Edit(1));
+        app.editing.as_mut().unwrap().entry.group = "other".into();
+        app.commit_edit();
+        assert!(app.config.group_env.is_empty());
+    }
+
+    #[test]
+    fn export_and_import_mention_environment_variables() {
+        let dir = temp_dir("env-export");
+        let mut app = sample();
+        app.config.entries[0].env = envmap(&[("TOKEN", "abc")]);
+        let path = dir.join("all.json");
+        app.export_to(&path, None);
+        assert_eq!(
+            app.notice.as_ref().unwrap().0,
+            format!("Exported 4 to {}; includes the commands' own environment variables", path.display())
+        );
+        app.export_to(&path, Some("db"));
+        assert_eq!(
+            app.notice.as_ref().unwrap().0,
+            format!("Exported 1 to {}", path.display()),
+            "no variables in this group"
+        );
+
+        let mut other = app_of(vec![]);
+        other.import_from(&path);
+        other.import_from(&write_json(&dir, "env.json", r#"[{"name":"e","command":"ls","env":{"A":"1"}}]"#));
+        assert_eq!(
+            other.notice.as_ref().unwrap().0,
+            "Imported 1, skipped 0 duplicates; 1 set environment variables, check them before starting"
+        );
+        assert_eq!(other.config.entries[1].env, envmap(&[("A", "1")]));
+    }
+
+    #[test]
+    fn an_import_with_a_code_loading_variable_is_refused_whole() {
+        let dir = temp_dir("env-evil");
+        let mut app = app_of(vec![]);
+        let file = write_json(
+            &dir,
+            "evil.json",
+            r#"[{"name":"fine","command":"ls"},{"name":"sneaky","command":"ls","env":{"DYLD_INSERT_LIBRARIES":"/tmp/x.dylib"}}]"#,
+        );
+        app.import_from(&file);
+        assert!(app.config.entries.is_empty(), "nothing is imported when one entry is bad");
+        let msg = &app.notice.as_ref().unwrap().0;
+        assert!(
+            msg.starts_with("Import failed: bad entry \"sneaky\"")
+                && msg.contains("DYLD_INSERT_LIBRARIES is not allowed"),
+            "{msg}"
+        );
     }
 }

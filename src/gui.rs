@@ -2,17 +2,17 @@
 //! `Core`; this file only draws it and turns clicks into `Act`s and `Action`s.
 
 use crate::ansi;
-use crate::core::{Act, Core, Effect, GroupAct, StatusKind, status_label};
+use crate::core::{Act, Core, Effect, EnvScope, GroupAct, StatusKind, status_label};
 use crate::ctl;
 use crate::menu::{self, Action, Item};
 use crate::runner::{Proc, Status, Stream};
 use rust_glass::accessibility::Role;
 use rust_glass::context::{Cursor, HostCommand};
 use rust_glass::prelude::*;
-use rust_glass::{Painter, Waker};
 use rust_glass::text::TextLayout;
 use rust_glass::widgets::popup::popup;
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
+use rust_glass::{Painter, Waker};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -263,7 +263,15 @@ fn paint_button(ui: &mut Ui, look: &Look, r: &Response, tone: Tone) -> Color {
 }
 
 /// A round-ended button with one icon. The tooltip says what it does.
-fn icon_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, glyph: Glyph, tip: &str, tone: Tone) -> bool {
+fn icon_button(
+    ui: &mut Ui,
+    look: &Look,
+    id: impl std::hash::Hash,
+    rect: Rect,
+    glyph: Glyph,
+    tip: &str,
+    tone: Tone,
+) -> bool {
     let id = ui.make_id(id);
     let r = press_area(ui, id, rect, tip);
     record(tip, rect);
@@ -278,7 +286,16 @@ fn icon_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, g
 
 /// A round-ended button with a label, and an optional icon before it.
 #[allow(clippy::too_many_arguments)]
-fn text_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, glyph: Option<Glyph>, label: &str, tip: &str, tone: Tone) -> bool {
+fn text_button(
+    ui: &mut Ui,
+    look: &Look,
+    id: impl std::hash::Hash,
+    rect: Rect,
+    glyph: Option<Glyph>,
+    label: &str,
+    tip: &str,
+    tone: Tone,
+) -> bool {
     let id = ui.make_id(id);
     let r = press_area(ui, id, rect, label);
     record(label, rect);
@@ -315,7 +332,14 @@ fn dialog_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
 
 /// A question with Cancel and a confirming button. Returns true when confirmed; `open` is
 /// cleared on either answer and on Escape.
-fn confirm_dialog(ctx: &mut Context, id: &'static str, open: &mut bool, title: &str, text: &str, confirm: &str) -> bool {
+fn confirm_dialog(
+    ctx: &mut Context,
+    id: &'static str,
+    open: &mut bool,
+    title: &str,
+    text: &str,
+    confirm: &str,
+) -> bool {
     let (mut ok, mut cancel) = (false, false);
     modal(ctx, Id::new(id), open, 400.0, |ui| {
         ui.subheading(title);
@@ -350,7 +374,14 @@ const fn mrow(icon: Option<Icon>, label: &'static str) -> MenuRow {
 }
 
 /// A "⋯" button and the menu it opens; returns the chosen row.
-fn more_menu(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, width: f32, rows: &[MenuRow]) -> Option<usize> {
+fn more_menu(
+    ui: &mut Ui,
+    look: &Look,
+    id: impl std::hash::Hash,
+    rect: Rect,
+    width: f32,
+    rows: &[MenuRow],
+) -> Option<usize> {
     let key = ui.make_id(id);
     let r = press_area(ui, key, rect, "More");
     record("More", rect);
@@ -443,7 +474,13 @@ impl Gui {
     /// A dialog is up, so the window behind it must not react to mouse or keyboard.
     fn modal_open(&self) -> bool {
         let c = &self.core;
-        c.editing.is_some() || c.renaming.is_some() || c.confirm_delete.is_some() || c.confirm_quit || c.show_about || c.show_cli
+        c.editing.is_some()
+            || c.env_edit.is_some()
+            || c.renaming.is_some()
+            || c.confirm_delete.is_some()
+            || c.confirm_quit
+            || c.show_about
+            || c.show_cli
     }
 
     fn dark(&self) -> bool {
@@ -626,7 +663,15 @@ impl Gui {
             ui.painter().fill(area, Corner::Radius(22.0), look.log_bg);
             ui.painter().stroke(area, Corner::Radius(22.0), 1.0, look.line);
             let Some(idx) = selected else {
-                put_mid(ui, area.min.x + 22.0, area.min.y + 28.0, "Select a command to see its output.", 13.5, Weight::Regular, look.faint);
+                put_mid(
+                    ui,
+                    area.min.x + 22.0,
+                    area.min.y + 28.0,
+                    "Select a command to see its output.",
+                    13.5,
+                    Weight::Regular,
+                    look.faint,
+                );
                 return;
             };
             let proc = core.procs[idx].clone();
@@ -658,6 +703,7 @@ impl Gui {
             return;
         }
         self.edit_dialog(ctx, look);
+        self.env_dialog(ctx, look);
         self.rename_dialog(ctx);
         self.delete_dialog(ctx);
         self.about_dialog(ctx);
@@ -678,7 +724,12 @@ impl Gui {
             ui.caption("Name");
             ui.add(TextEdit::new(&mut ed.entry.name).hint("db tunnel").width(480.0));
             ui.caption("Command");
-            ui.add(TextEdit::new(&mut ed.entry.command).hint("ssh -N -L 5432:db.internal:5432 bastion").rows(3).width(480.0));
+            ui.add(
+                TextEdit::new(&mut ed.entry.command)
+                    .hint("ssh -N -L 5432:db.internal:5432 bastion")
+                    .rows(2)
+                    .width(480.0),
+            );
             ui.caption("Group");
             ui.horizontal(|ui| {
                 let w = if groups.is_empty() { 480.0 } else { 350.0 };
@@ -703,6 +754,11 @@ impl Gui {
             });
             ui.caption("Working dir");
             ui.add(TextEdit::new(&mut ed.entry.cwd).hint("optional, ~ allowed").width(480.0));
+            ui.caption("Environment (KEY=value, one per line; overrides group and global values)");
+            ui.add(TextEdit::new(&mut ed.env_text).hint("API_URL=https://example.test").rows(3).width(480.0));
+            if let Some(err) = &ed.error {
+                ui.styled_text(err, TextStyle::new(12.5), look.red);
+            }
             ui.space(4.0);
             ui.checkbox(&mut ed.entry.autostart, "Start automatically when Panidock opens");
             ui.checkbox(&mut ed.entry.auto_restart, "Restart automatically if it exits unexpectedly");
@@ -716,12 +772,48 @@ impl Gui {
                     save = true;
                 }
             });
-            let _ = look;
         });
         if save {
             core.commit_edit();
         } else if ok || (!open && core.editing.is_some()) {
             core.editing = None;
+        }
+    }
+
+    fn env_dialog(&mut self, ctx: &mut Context, look: &Look) {
+        let mut open = self.core.env_edit.is_some();
+        let (mut save, mut cancel) = (false, false);
+        let core = &mut self.core;
+        modal(ctx, Id::new("env"), &mut open, 520.0, |ui| {
+            let Some(draft) = core.env_edit.as_mut() else { return };
+            let (title, who) = match &draft.scope {
+                EnvScope::All => ("Environment for all commands".to_string(), "every command".to_string()),
+                EnvScope::Group(g) if g.is_empty() => {
+                    ("Environment for ungrouped commands".to_string(), "the ungrouped commands".to_string())
+                }
+                EnvScope::Group(g) => (format!("Environment for “{g}”"), format!("every command in “{g}”")),
+            };
+            ui.subheading(&title);
+            ui.secondary(&format!("Set for {who}. A group overrides the global values and a command overrides both. Applies the next time a command starts."));
+            ui.space(6.0);
+            ui.add(TextEdit::new(&mut draft.text).hint("KEY=value, one per line").rows(7).width(480.0));
+            if let Some(err) = &draft.error {
+                ui.styled_text(err, TextStyle::new(12.5), look.red);
+            }
+            ui.space(10.0);
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Cancel", false) {
+                    cancel = true;
+                }
+                if dialog_button(ui, "Save", true) {
+                    save = true;
+                }
+            });
+        });
+        if save {
+            core.save_env();
+        } else if cancel || (!open && core.env_edit.is_some()) {
+            core.cancel_env();
         }
     }
 
@@ -886,8 +978,22 @@ fn paint_background(ctx: &mut Context, look: &Look) {
     let mut p = ctx.background();
     p.gradient(screen, 0.0, a, b, vec2(0.9, 1.0));
     let big = screen.width().max(screen.height()) * 0.5;
-    p.fill(Rect::from_center_size(vec2(screen.min.x + screen.width() * 0.2, screen.min.y + screen.height() * 0.25), Vec2::splat(big)), big * 0.5, blob1);
-    p.fill(Rect::from_center_size(vec2(screen.min.x + screen.width() * 0.85, screen.min.y + screen.height() * 0.8), Vec2::splat(big * 0.9)), big * 0.45, blob2);
+    p.fill(
+        Rect::from_center_size(
+            vec2(screen.min.x + screen.width() * 0.2, screen.min.y + screen.height() * 0.25),
+            Vec2::splat(big),
+        ),
+        big * 0.5,
+        blob1,
+    );
+    p.fill(
+        Rect::from_center_size(
+            vec2(screen.min.x + screen.width() * 0.85, screen.min.y + screen.height() * 0.8),
+            Vec2::splat(big * 0.9),
+        ),
+        big * 0.45,
+        blob2,
+    );
     p.blur(screen, 0.0, 90.0);
 }
 
@@ -898,7 +1004,13 @@ fn draw_list(ui: &mut Ui, look: &Look, core: &Core) -> Acts {
         let c = ui.available().center();
         let l = lay(ui, "No commands yet", 19.0, Weight::Semibold, false);
         put(ui, vec2(c.x - l.size.x * 0.5, c.y - 50.0), &l, look.text);
-        for (n, line) in ["Add one to run an SSH tunnel, dev server, or any long-running process,", "or use File > Import to load a shared set."].iter().enumerate() {
+        for (n, line) in [
+            "Add one to run an SSH tunnel, dev server, or any long-running process,",
+            "or use File > Import to load a shared set.",
+        ]
+        .iter()
+        .enumerate()
+        {
             let l = lay(ui, line, 13.5, Weight::Regular, false);
             put(ui, vec2(c.x - l.size.x * 0.5, c.y - 18.0 + n as f32 * 22.0), &l, look.faint);
         }
@@ -929,7 +1041,16 @@ fn draw_list(ui: &mut Ui, look: &Look, core: &Core) -> Acts {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn group_header(ui: &mut Ui, look: &Look, core: &Core, g: &str, idxs: &[usize], collapsed: bool, r: Rect, acts: &mut Acts) {
+fn group_header(
+    ui: &mut Ui,
+    look: &Look,
+    core: &Core,
+    g: &str,
+    idxs: &[usize],
+    collapsed: bool,
+    r: Rect,
+    acts: &mut Acts,
+) {
     let running = idxs.iter().filter(|&&i| matches!(core.procs[i].status(), Status::Running { .. })).count();
     let all_active = !idxs.is_empty() && idxs.iter().all(|&i| core.procs[i].is_active());
     let cy = r.center().y;
@@ -938,7 +1059,11 @@ fn group_header(ui: &mut Ui, look: &Look, core: &Core, g: &str, idxs: &[usize], 
     let toggle = rect(r.max.x - 14.0 - 40.0, cy - 14.0, 40.0, 28.0);
     let more = rect(toggle.min.x - 6.0 - 36.0, cy - 14.0, 36.0, 28.0);
     let owned = g.to_string();
-    let mut rows = vec![mrow(None, "Restart all"), mrow(Some(Icon::Plus), "Add command here")];
+    let mut rows = vec![
+        mrow(None, "Restart all"),
+        mrow(Some(Icon::Plus), "Add command here"),
+        mrow(Some(Icon::Sliders), "Environment…"),
+    ];
     let rename_at = if g.is_empty() {
         None
     } else {
@@ -950,15 +1075,25 @@ fn group_header(ui: &mut Ui, look: &Look, core: &Core, g: &str, idxs: &[usize], 
     match more_menu(ui, look, (&key, "more"), more, 210.0, &rows) {
         Some(0) => acts.push(Act::Group(GroupAct::Restart, owned.clone())),
         Some(1) => acts.push(Act::AddTo(owned.clone())),
+        Some(2) => acts.push(Act::GroupEnv(owned.clone())),
         Some(n) if Some(n) == rename_at => acts.push(Act::RenameGroup(owned.clone())),
         Some(n) if n == export_at => acts.push(Act::ExportGroup(owned.clone())),
         _ => {}
     }
     if all_active {
-        if icon_button(ui, look, (&key, "toggle"), toggle, Glyph::Stop, "Stop all in this group", Tone::Fill(look.red)) {
+        if icon_button(ui, look, (&key, "toggle"), toggle, Glyph::Stop, "Stop all in this group", Tone::Fill(look.red))
+        {
             acts.push(Act::Group(GroupAct::Stop, owned.clone()));
         }
-    } else if icon_button(ui, look, (&key, "toggle"), toggle, Glyph::Play, "Start all in this group", Tone::Fill(look.green)) {
+    } else if icon_button(
+        ui,
+        look,
+        (&key, "toggle"),
+        toggle,
+        Glyph::Play,
+        "Start all in this group",
+        Tone::Fill(look.green),
+    ) {
         acts.push(Act::Group(GroupAct::Start, owned.clone()));
     }
 
@@ -972,7 +1107,15 @@ fn group_header(ui: &mut Ui, look: &Look, core: &Core, g: &str, idxs: &[usize], 
     let title = if g.is_empty() { "Ungrouped" } else { g };
     let title = fit(ui, title, 14.0, Weight::Semibold, false, (title_area.width() - 150.0).max(40.0));
     put(ui, vec2(r.min.x + 30.0, cy - title.size.y * 0.5), &title, look.sub);
-    put_mid(ui, r.min.x + 30.0 + title.size.x + 10.0, cy, &format!("{running}/{} running", idxs.len()), 12.0, Weight::Regular, look.faint);
+    put_mid(
+        ui,
+        r.min.x + 30.0 + title.size.x + 10.0,
+        cy,
+        &format!("{running}/{} running", idxs.len()),
+        12.0,
+        Weight::Regular,
+        look.faint,
+    );
     if resp.clicked {
         acts.push(Act::Toggle(owned));
     }
@@ -996,7 +1139,12 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
     {
         let mut p = ui.painter();
         p.fill(r, Corner::Radius(18.0), fill);
-        p.stroke(r, Corner::Radius(18.0), if selected { 1.5 } else { 1.0 }, if selected { look.blue } else { look.line });
+        p.stroke(
+            r,
+            Corner::Radius(18.0),
+            if selected { 1.5 } else { 1.0 },
+            if selected { look.blue } else { look.line },
+        );
         p.fill(rect(r.min.x + 8.0, r.min.y + 14.0, 4.0, r.height() - 28.0), Corner::Capsule, color);
     }
 
@@ -1042,8 +1190,25 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
     let label = fit(ui, &label, 11.5, Weight::Semibold, false, (text_w - name.size.x - 30.0).max(40.0));
     let pill_x = r.min.x + 26.0 + name.size.x + 10.0;
     let pill_w = label.size.x + 18.0;
-    ui.painter().fill(rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - 10.0, pill_w, 20.0), Corner::Capsule, color.alpha(0.18));
+    ui.painter().fill(
+        rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - 10.0, pill_w, 20.0),
+        Corner::Capsule,
+        color.alpha(0.18),
+    );
     put(ui, vec2(pill_x + 9.0, r.min.y + 12.0 + name.size.y * 0.5 - label.size.y * 0.5), &label, color);
+    let vars = core.config.effective_env(i).len();
+    if vars > 0 {
+        let x = pill_x + pill_w + 6.0;
+        let badge = format!("env {vars}");
+        let l = lay(ui, &badge, 11.0, Weight::Medium, false);
+        if x + l.size.x + 16.0 < buttons_left - 8.0 {
+            let cy = r.min.y + 12.0 + name.size.y * 0.5;
+            let badge_rect = rect(x, cy - 9.0, l.size.x + 14.0, 18.0);
+            record("env badge", badge_rect);
+            ui.painter().stroke(badge_rect, Corner::Capsule, 1.0, look.faint.alpha(0.6));
+            put(ui, vec2(x + 7.0, cy - l.size.y * 0.5), &l, look.faint);
+        }
+    }
     let command = fit(ui, &one_line(&e.command), 12.0, Weight::Regular, true, text_w);
     put(ui, vec2(r.min.x + 26.0, r.max.y - 12.0 - command.size.y), &command, look.faint);
 }
@@ -1074,34 +1239,41 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
             let off = scroll_offset(ui, "logs");
             set_scroll_offset(ui, "logs", vec2(off.x, max_y));
         }
-        ScrollArea::both().id("logs").height(body.height()).content_width(content_w).show_rows(ui, LOG_ROW_H, total, |ui, range| {
-            ui.spacing = 0.0;
-            // Copy the visible rows out so the output threads are not blocked during layout.
-            let rows: Vec<(Stream, String)> = proc.with_logs(|logs| {
-                logs.iter().skip(range.start).take(range.len()).map(|l| (l.stream, l.text.clone())).collect()
-            });
-            for (stream, text) in &rows {
-                let row = ui.allocate(vec2(content_w, LOG_ROW_H));
-                let (tag, tag_color, text_color) = match stream {
-                    Stream::Out => ("OUT", look.green.alpha(0.7), look.green),
-                    Stream::Err => ("ERR", look.red, look.red),
-                    Stream::Sys => ("SYS", look.faint, look.sub),
-                };
-                if *stream == Stream::Err {
-                    ui.painter().fill(row, 0.0, look.red.alpha(0.10));
+        ScrollArea::both().id("logs").height(body.height()).content_width(content_w).show_rows(
+            ui,
+            LOG_ROW_H,
+            total,
+            |ui, range| {
+                ui.spacing = 0.0;
+                // Copy the visible rows out so the output threads are not blocked during layout.
+                let rows: Vec<(Stream, String)> = proc.with_logs(|logs| {
+                    logs.iter().skip(range.start).take(range.len()).map(|l| (l.stream, l.text.clone())).collect()
+                });
+                for (stream, text) in &rows {
+                    let row = ui.allocate(vec2(content_w, LOG_ROW_H));
+                    let (tag, tag_color, text_color) = match stream {
+                        Stream::Out => ("OUT", look.green.alpha(0.7), look.green),
+                        Stream::Err => ("ERR", look.red, look.red),
+                        Stream::Sys => ("SYS", look.faint, look.sub),
+                    };
+                    if *stream == Stream::Err {
+                        ui.painter().fill(row, 0.0, look.red.alpha(0.10));
+                    }
+                    let tag = lay(ui, tag, 10.5, Weight::Semibold, true);
+                    put(ui, vec2(row.min.x + 4.0, row.center().y - tag.size.y * 0.5), &tag, tag_color);
+                    let mut x = row.min.x + TAG_W;
+                    let shown: String = text.chars().take(MAX_SHOWN).collect();
+                    for seg in ansi::parse(&shown, look.dark) {
+                        let color = seg.color.map_or(text_color, |c| {
+                            Color::rgb(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0)
+                        });
+                        let l = lay(ui, &seg.text, LOG_FONT, Weight::Regular, true);
+                        put(ui, vec2(x, row.center().y - l.size.y * 0.5), &l, color);
+                        x += l.size.x;
+                    }
                 }
-                let tag = lay(ui, tag, 10.5, Weight::Semibold, true);
-                put(ui, vec2(row.min.x + 4.0, row.center().y - tag.size.y * 0.5), &tag, tag_color);
-                let mut x = row.min.x + TAG_W;
-                let shown: String = text.chars().take(MAX_SHOWN).collect();
-                for seg in ansi::parse(&shown, look.dark) {
-                    let color = seg.color.map_or(text_color, |c| Color::rgb(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0));
-                    let l = lay(ui, &seg.text, LOG_FONT, Weight::Regular, true);
-                    put(ui, vec2(x, row.center().y - l.size.y * 0.5), &l, color);
-                    x += l.size.x;
-                }
-            }
-        });
+            },
+        );
         // Scrolled up: stop following. Back at the bottom: follow again.
         if !(grew && *follow) {
             *follow = scroll_offset(ui, "logs").y >= max_y - 2.0 * LOG_ROW_H;
@@ -1690,6 +1862,114 @@ mod tests {
     }
 
     #[test]
+    fn the_group_menu_opens_the_environment_dialog_and_saves_it() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "db")]);
+        r.open("More", 0);
+        r.click_on("Environment…");
+        r.idle(20);
+        let draft = r.gui.core.env_edit.as_mut().expect("dialog opens");
+        assert_eq!(draft.scope, EnvScope::Group("web".into()));
+        draft.text = "REGION=eu".into();
+        r.click_on("Save");
+        assert!(r.gui.core.env_edit.is_none());
+        assert_eq!(r.gui.core.config.group_env["web"]["REGION"], "eu");
+        // Both commands of the other group are untouched; this row now shows the badge.
+        r.idle(5);
+        assert_eq!(r.rects("env badge").len(), 1);
+    }
+
+    #[test]
+    fn the_commands_menu_edits_the_global_environment_and_cancel_discards() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        menu::push(Action::EditEnv);
+        r.idle(20);
+        assert_eq!(r.gui.core.env_edit.as_ref().unwrap().scope, EnvScope::All);
+        r.gui.core.env_edit.as_mut().unwrap().text = "X=1".into();
+        r.click_on("Save");
+        assert_eq!(r.gui.core.config.env["X"], "1");
+        r.idle(5);
+        assert_eq!(r.rects("env badge").len(), 2, "every command inherits it");
+
+        r.idle(30);
+        menu::push(Action::EditEnv);
+        r.idle(20);
+        r.gui.core.env_edit.as_mut().unwrap().text = "Y=2".into();
+        r.click_on("Cancel");
+        assert!(r.gui.core.env_edit.is_none());
+        assert!(!r.gui.core.config.env.contains_key("Y"));
+
+        r.idle(30);
+        menu::push(Action::EditEnv);
+        r.idle(20);
+        r.key(Key::Escape);
+        r.idle(20);
+        assert!(r.gui.core.env_edit.is_none());
+    }
+
+    #[test]
+    fn the_environment_dialog_shows_a_mistake_and_stays_open() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        menu::push(Action::EditEnv);
+        r.idle(20);
+        r.gui.core.env_edit.as_mut().unwrap().text = "LD_PRELOAD=/tmp/x.so".into();
+        r.click_on("Save");
+        let kept = r.gui.core.env_edit.as_ref().expect("still open");
+        assert!(kept.error.as_deref().unwrap().contains("LD_PRELOAD is not allowed"));
+        r.idle(5);
+    }
+
+    #[test]
+    fn ungrouped_and_named_environment_dialogs_have_their_own_titles() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "web")]);
+        r.gui.core.act(Act::GroupEnv(String::new()));
+        r.idle(20);
+        assert_eq!(r.gui.core.env_edit.as_ref().unwrap().scope, EnvScope::Group(String::new()));
+        r.click_on("Cancel");
+        r.idle(30);
+        r.gui.core.act(Act::GroupEnv("web".into()));
+        r.idle(20);
+        assert!(r.has("Save"));
+    }
+
+    #[test]
+    fn the_command_editor_saves_its_environment_and_reports_a_mistake() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        {
+            let ed = r.gui.core.editing.as_mut().unwrap();
+            ed.entry.command = "env".into();
+            ed.env_text = "NOT A LINE".into();
+        }
+        r.idle(3);
+        r.click_on("Save");
+        let ed = r.gui.core.editing.as_ref().expect("the editor stays open");
+        assert!(ed.error.as_deref().unwrap().contains("expected KEY=value"));
+        r.idle(5);
+
+        r.gui.core.editing.as_mut().unwrap().env_text = "A=1".into();
+        r.click_on("Save");
+        assert!(r.gui.core.editing.is_none());
+        assert_eq!(r.gui.core.config.entries[0].env["A"], "1");
+        r.idle(5);
+        assert_eq!(r.rects("env badge").len(), 1);
+    }
+
+    #[test]
+    fn a_dialog_for_environment_blocks_the_window_behind_it() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.act(Act::GroupEnv(String::new()));
+        r.idle(20);
+        assert!(r.gui.modal_open());
+    }
+
+    #[test]
     fn cli_dialog_closes_with_its_button() {
         let _g = lock();
         let mut r = Rig::new(vec![]);
@@ -1763,7 +2043,8 @@ mod tests {
     #[test]
     fn log_pane_shows_output_follows_the_end_and_clears() {
         let _g = lock();
-        let mut r = Rig::new(vec![ent("a", "seq 1 400; echo oops >&2; printf '\\033[32mgreen\\033[0m\\n'; sleep 30", "")]);
+        let mut r =
+            Rig::new(vec![ent("a", "seq 1 400; echo oops >&2; printf '\\033[32mgreen\\033[0m\\n'; sleep 30", "")]);
         r.click_on("Start");
         wait_for(&mut r, |g| g.core.procs[0].with_logs(|l| l.len()) > 400);
         r.idle(10);
@@ -1877,18 +2158,30 @@ mod tests {
         let mut gui = Gui::for_test(cfg(vec![
             ent("db tunnel", "ssh -N -L 5432:db.internal:5432 bastion", "staging"),
             ent("redis tunnel", "ssh -N -L 6379:cache.internal:6379 bastion", "staging"),
-            ent("api dev server", "printf '\\033[32mready\\033[0m on :8080\\n'; printf '\\033[31mwarn\\033[0m slow query\\n' >&2; sleep 60", ""),
-            ent("a very long command name that has to be truncated somewhere around here", "echo hello && sleep 5", "prod"),
+            ent(
+                "api dev server",
+                "printf '\\033[32mready\\033[0m on :8080\\n'; printf '\\033[31mwarn\\033[0m slow query\\n' >&2; sleep 60",
+                "",
+            ),
+            ent(
+                "a very long command name that has to be truncated somewhere around here",
+                "echo hello && sleep 5",
+                "prod",
+            ),
         ]));
         gui.core.config.theme = if dark { 2 } else { 1 };
         gui.show_menu = std::env::var("SHOT_MENU").is_ok();
+        gui.core.config.env = [("TZ".to_string(), "UTC".to_string())].into();
+        gui.core.config.group_env.insert("staging".into(), [("DB_HOST".to_string(), "db.staging".to_string())].into());
+        gui.core.config.entries[0].env = [("PGPASSWORD".to_string(), "secret".to_string())].into();
         gui.core.act(Act::Start(2));
         gui.core.act(Act::Start(0));
         std::thread::sleep(Duration::from_millis(700));
         gui.core.selected = Some(2);
         if let Ok(which) = std::env::var("SHOT_DIALOG") {
             match which.as_str() {
-                "edit" => gui.core.act(Act::AddTo("staging".into())),
+                "edit" => gui.core.act(Act::Edit(0)),
+                "env" => gui.core.act(Act::GroupEnv("staging".into())),
                 "quit" => gui.core.confirm_quit = true,
                 "delete" => gui.core.confirm_delete = Some(1),
                 "cli" => gui.core.show_cli = true,

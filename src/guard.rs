@@ -167,9 +167,7 @@ mod imp {
         fn spawn_retrying(exe: &Path) -> std::io::Result<ChildStdin> {
             for _ in 0..40 {
                 match spawn_guardian(exe) {
-                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                        thread::sleep(Duration::from_millis(50))
-                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => thread::sleep(Duration::from_millis(50)),
                     other => return other,
                 }
             }

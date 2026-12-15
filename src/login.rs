@@ -90,7 +90,10 @@ pub fn enable_in(home: &Path, config: &Path, exe: &Path) -> io::Result<PathBuf> 
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the program path contains control characters"));
     }
     if exe_str.ends_with(" (deleted)") {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the program was replaced while running; restart it first"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the program was replaced while running; restart it first",
+        ));
     }
     let path = entry_path(home, config);
     if let Some(dir) = path.parent() {

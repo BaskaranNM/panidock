@@ -179,7 +179,9 @@ pub fn setup_message(claude: &Path, remove_it: bool) -> String {
         Ok(Outcome::Installed(_)) => "Claude Code skill installed".into(),
         Ok(Outcome::Updated(_)) => "Claude Code skill updated".into(),
         Ok(Outcome::UpToDate(_)) => "Claude Code skill is already up to date".into(),
-        Ok(Outcome::Kept(_)) => "A skill you edited is already there; left unchanged (panidock setup --force replaces it)".into(),
+        Ok(Outcome::Kept(_)) => {
+            "A skill you edited is already there; left unchanged (panidock setup --force replaces it)".into()
+        }
         Ok(Outcome::NoClaude) => "Claude Code folder not found".into(),
         Err(e) => format!("Skill install failed: {e}"),
     }
@@ -515,7 +517,10 @@ mod tests {
         assert!(matches!(auto_install_in(&dir), Some(Outcome::Updated(_))));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
         // A managed copy that grants different tools is left for an explicit `setup`.
-        let narrower = current.replace("allowed-tools: Bash(panidock status:*), Bash(panidock logs:*)", "allowed-tools: Bash(panidock status:*)");
+        let narrower = current.replace(
+            "allowed-tools: Bash(panidock status:*), Bash(panidock logs:*)",
+            "allowed-tools: Bash(panidock status:*)",
+        );
         assert_ne!(narrower, current);
         std::fs::write(&path, &narrower).unwrap();
         assert_eq!(auto_install_in(&dir), None);

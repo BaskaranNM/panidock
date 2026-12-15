@@ -23,6 +23,25 @@ Failed) and its own output pane. Commands persist across launches.
   `~/.config` on Linux). It is written atomically, and a file that cannot be parsed is renamed to
   `commands.json.corrupt-<time>` instead of being overwritten.
 
+## Environment variables
+
+Set variables for every command (Commands > Environment Variables…), for one group (the group's ⋯
+menu > Environment…) or for a single command (the Environment box in its editor). One `KEY=value`
+per line; blank lines and `#` comments are skipped, `export KEY=value` and quoted values work.
+A command gets the global variables, then its group's, then its own, so the more specific one
+wins. A row with variables shows an `env N` badge (N counts everything that applies to it).
+
+- Changes apply the next time a command starts; a running command keeps what it started with.
+- Names are letters, digits and `_`. `LD_PRELOAD`, `LD_AUDIT` and `DYLD_*` are refused because they
+  load code into every program the command runs, and values are a single line.
+- Variables are stored in plain text in `commands.json`. Exports include a command's own variables
+  (the notice says so), so remove secrets before sharing a file; group and global variables are
+  never exported. Importing a file that sets variables is mentioned in the notice, and one that tries
+  a refused name is rejected whole.
+- The CLI and agents never see the values: `status`, `logs` and the control channel carry names,
+  groups, commands and state only.
+- Your login shell still runs first (`-l`), so a variable your shell profile sets again wins.
+
 ## Import and export
 
 File > Import / Export read and write plain JSON (name, command, group, working directory and the

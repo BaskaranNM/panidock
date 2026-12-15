@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// Environment variables, sorted by name so the saved file and the editor are stable.
+pub type Env = BTreeMap<String, String>;
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Entry {
@@ -17,6 +21,9 @@ pub struct Entry {
     pub autostart: bool,
     #[serde(default)]
     pub auto_restart: bool,
+    /// This command's own variables; they win over its group's and the global ones.
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
+    pub env: Env,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -28,6 +35,12 @@ pub struct Config {
     /// 0 = follow the OS, 1 = light, 2 = dark.
     #[serde(default)]
     pub theme: u8,
+    /// Variables for every command.
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
+    pub env: Env,
+    /// Variables for every command in a group, by group name ("" is the ungrouped bucket).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_env: BTreeMap<String, Env>,
     /// Where `save` writes. `None` (a default or test config) means saving is a no-op, so only
     /// a config loaded from, or bound to, a file can ever touch the disk.
     #[serde(skip)]
@@ -187,6 +200,56 @@ impl Config {
         names
     }
 
+    /// What a command runs with: global variables, then its group's, then its own.
+    pub fn effective_env(&self, idx: usize) -> Env {
+        let Some(e) = self.entries.get(idx) else { return Env::new() };
+        let mut env = self.env.clone();
+        if let Some(group) = self.group_env.get(e.group.trim()) {
+            env.extend(group.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        env.extend(e.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env
+    }
+
+    /// The entry as it must be started: its `env` is the merged one.
+    pub fn effective(&self, idx: usize) -> Entry {
+        let mut e = self.entries[idx].clone();
+        e.env = self.effective_env(idx);
+        e
+    }
+
+    /// Set a group's variables; an empty set removes the group's entry.
+    pub fn set_group_env(&mut self, group: &str, env: Env) {
+        if env.is_empty() {
+            self.group_env.remove(group);
+        } else {
+            self.group_env.insert(group.to_string(), env);
+        }
+    }
+
+    /// Move a group's variables to its new name. Variables the target group already has win.
+    pub fn rename_group_env(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        if let Some(moved) = self.group_env.remove(old) {
+            let target = self.group_env.entry(new.to_string()).or_default();
+            for (k, v) in moved {
+                target.entry(k).or_insert(v);
+            }
+            if target.is_empty() {
+                self.group_env.remove(new);
+            }
+        }
+    }
+
+    /// Forget the variables of groups that no command belongs to any more.
+    pub fn prune_group_env(&mut self) {
+        let groups: std::collections::HashSet<String> =
+            self.entries.iter().map(|e| e.group.trim().to_string()).collect();
+        self.group_env.retain(|g, _| groups.contains(g));
+    }
+
     pub fn new_id(&mut self) -> u64 {
         self.next_id = self.next_id.saturating_add(1);
         self.next_id
@@ -197,6 +260,82 @@ impl Config {
 /// make the name impossible to type on the CLI), whitespace trimmed.
 pub fn clean_label(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
+}
+
+const MAX_ENV_VARS: usize = 256;
+const MAX_ENV_KEY: usize = 128;
+const MAX_ENV_VALUE: usize = 16 * 1024;
+
+/// Whether one variable may be set. `LD_PRELOAD`, `LD_AUDIT` and `DYLD_*` load code into every
+/// program the command starts, which a file someone sent you must not be able to arrange.
+pub fn check_env_var(key: &str, value: &str) -> Result<(), String> {
+    let mut chars = key.chars();
+    let head_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if !head_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("{key:?} is not a valid variable name (letters, digits and _, not starting with a digit)"));
+    }
+    if key.len() > MAX_ENV_KEY {
+        return Err(format!("the name {key:?} is longer than {MAX_ENV_KEY} characters"));
+    }
+    if key == "LD_PRELOAD" || key == "LD_AUDIT" || key.starts_with("DYLD_") {
+        return Err(format!("{key} is not allowed: it loads code into every program the command runs"));
+    }
+    if value.contains(['\0', '\n', '\r']) {
+        return Err(format!("the value of {key} must be a single line"));
+    }
+    if value.len() > MAX_ENV_VALUE {
+        return Err(format!("the value of {key} is longer than {MAX_ENV_VALUE} bytes"));
+    }
+    Ok(())
+}
+
+pub fn check_env(env: &Env) -> Result<(), String> {
+    if env.len() > MAX_ENV_VARS {
+        return Err(format!("more than {MAX_ENV_VARS} variables"));
+    }
+    env.iter().try_for_each(|(k, v)| check_env_var(k, v))
+}
+
+/// Parse `KEY=value` lines. Blank lines and `#` comments are skipped, `export ` is allowed, the
+/// value is trimmed and one pair of surrounding quotes is removed. A repeated name keeps its
+/// last value.
+pub fn parse_env(text: &str) -> Result<Env, String> {
+    let mut env = Env::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {}: expected KEY=value", n + 1));
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let value = match value.as_bytes() {
+            [q @ (b'"' | b'\''), .., last] if q == last && value.len() >= 2 => &value[1..value.len() - 1],
+            _ => value,
+        };
+        check_env_var(key, value).map_err(|m| format!("line {}: {m}", n + 1))?;
+        env.insert(key.to_string(), value.to_string());
+    }
+    check_env(&env)?;
+    Ok(env)
+}
+
+/// The editable form of a set of variables, the inverse of `parse_env`.
+pub fn env_text(env: &Env) -> String {
+    env.iter()
+        .map(|(k, v)| {
+            let lead = v.starts_with(['"', '\'']);
+            if v != v.trim() || lead {
+                let q = if v.contains('"') { '\'' } else { '"' };
+                format!("{k}={q}{v}{q}")
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Portable form for sharing: ids are dropped so imports always get fresh ones.
@@ -240,6 +379,7 @@ pub fn import_json_counted(text: &str) -> Result<(Vec<Entry>, usize), String> {
         if e.command.trim().is_empty() {
             continue;
         }
+        check_env(&e.env).map_err(|m| format!("bad entry {:?}: {m}", clean_label(&e.name)))?;
         e.id = 0;
         if e.autostart || e.auto_restart {
             cleared += 1;
@@ -265,7 +405,14 @@ mod tests {
     use crate::testutil::temp_dir;
 
     fn entry(name: &str, group: &str) -> Entry {
-        Entry { id: 7, name: name.into(), command: format!("run {name}"), group: group.into(), auto_restart: true, ..Default::default() }
+        Entry {
+            id: 7,
+            name: name.into(),
+            command: format!("run {name}"),
+            group: group.into(),
+            auto_restart: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -352,14 +499,25 @@ mod tests {
         assert!(warning.contains("commands.json") && warning.contains(".corrupt-"));
         assert!(cfg.take_warning().is_none(), "taken once");
         assert!(!p.exists(), "the bad file was moved away");
-        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).collect();
+        let kept: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), "{ this is not json");
         // Saving afterwards writes a fresh file and leaves the backup alone.
         let cfg = cfg.with_store(p.clone());
         cfg.try_save().unwrap();
         assert!(p.exists());
-        assert_eq!(std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).count(), 1);
+        assert_eq!(
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .count(),
+            1
+        );
         // Without the flag (tests, load_from) nothing is renamed.
         let q = d.join("other.json");
         std::fs::write(&q, "nope").unwrap();
@@ -380,7 +538,10 @@ mod tests {
 
     #[test]
     fn groups_keep_first_seen_order_with_ungrouped_last() {
-        let cfg = Config { entries: vec![entry("a", ""), entry("b", "web"), entry("c", "db"), entry("d", "web")], ..Default::default() };
+        let cfg = Config {
+            entries: vec![entry("a", ""), entry("b", "web"), entry("c", "db"), entry("d", "web")],
+            ..Default::default()
+        };
         assert_eq!(cfg.group_names(), vec!["web", "db", ""]);
     }
 }
@@ -411,14 +572,26 @@ mod more_tests {
         assert!(cfg.store.is_none());
 
         let mut cfg = Config { theme: 2, next_id: 9, ..Default::default() };
-        cfg.entries.push(Entry { id: 3, name: "n".into(), command: "c".into(), group: "g".into(), cwd: "/tmp".into(), autostart: true, auto_restart: true });
+        cfg.entries.push(Entry {
+            id: 3,
+            name: "n".into(),
+            command: "c".into(),
+            group: "g".into(),
+            cwd: "/tmp".into(),
+            autostart: true,
+            auto_restart: true,
+            ..Default::default()
+        });
         cfg.store = Some(PathBuf::from("/should/not/serialize"));
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(!json.contains("store") && !json.contains("should/not"));
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!((back.theme, back.next_id), (2, 9));
         let e = &back.entries[0];
-        assert_eq!((e.id, e.name.as_str(), e.command.as_str(), e.group.as_str(), e.cwd.as_str()), (3, "n", "c", "g", "/tmp"));
+        assert_eq!(
+            (e.id, e.name.as_str(), e.command.as_str(), e.group.as_str(), e.cwd.as_str()),
+            (3, "n", "c", "g", "/tmp")
+        );
         assert!(e.autostart && e.auto_restart);
     }
 
@@ -652,7 +825,9 @@ mod more_tests {
             // The rename source does not exist, so rename errors, as it would on a read-only dir.
             set_aside(&aside_dir.join("missing.json"), "test", &mut warnings, &mut blocked);
             assert!(blocked);
-            assert!(warnings[0].contains("could not be set aside") && warnings[0].contains("changes will not be saved"));
+            assert!(
+                warnings[0].contains("could not be set aside") && warnings[0].contains("changes will not be saved")
+            );
             Config { blocked, warning: Some(warnings.join("; ")), ..Config::default() }
         };
         assert!(cfg.take_warning().is_some());
@@ -682,5 +857,200 @@ mod more_tests {
         let got = import_json("[{\"command\":\"\\u001b[2Jx rest\"}, {\"command\":\"\\u0007\"}]").unwrap();
         assert_eq!(got[0].name, "[2Jx");
         assert_eq!(got[1].name, "command");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Env {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn entry(name: &str, group: &str, vars: &[(&str, &str)]) -> Entry {
+        Entry {
+            name: name.into(),
+            command: format!("run {name}"),
+            group: group.into(),
+            env: env(vars),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_reads_keys_values_comments_export_and_quotes() {
+        let text = "# database\nexport DB_HOST = db.internal \n\nTOKEN=a=b=c\nQUOTED=\"  spaced  \"\nSINGLE='x y'\nEMPTY=\nWIN=line\r\n";
+        let got = parse_env(text).unwrap();
+        assert_eq!(
+            got,
+            env(&[
+                ("DB_HOST", "db.internal"),
+                ("TOKEN", "a=b=c"),
+                ("QUOTED", "  spaced  "),
+                ("SINGLE", "x y"),
+                ("EMPTY", ""),
+                ("WIN", "line")
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_keeps_the_last_of_a_repeated_name_and_accepts_nothing() {
+        assert_eq!(parse_env("A=1\nA=2").unwrap(), env(&[("A", "2")]));
+        assert!(parse_env("").unwrap().is_empty());
+        assert!(parse_env("  \n# only a comment\n").unwrap().is_empty());
+        // A lone quote is a value, not a pair.
+        assert_eq!(parse_env("Q=\"").unwrap(), env(&[("Q", "\"")]));
+    }
+
+    #[test]
+    fn parse_reports_the_line_of_the_first_problem() {
+        assert_eq!(parse_env("A=1\nnonsense").unwrap_err(), "line 2: expected KEY=value");
+        assert!(parse_env("1BAD=x").unwrap_err().starts_with("line 1: \"1BAD\" is not a valid variable name"));
+        assert!(parse_env("A B=x").unwrap_err().contains("not a valid variable name"));
+        assert!(parse_env("=x").unwrap_err().contains("not a valid variable name"));
+        assert!(parse_env(&format!("{}=x", "K".repeat(129))).unwrap_err().contains("longer than 128"));
+        assert!(parse_env(&format!("K={}", "v".repeat(16 * 1024 + 1))).unwrap_err().contains("longer than"));
+    }
+
+    #[test]
+    fn code_loading_variables_are_refused() {
+        for key in ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"] {
+            let err = parse_env(&format!("{key}=/tmp/x.so")).unwrap_err();
+            assert!(err.contains("not allowed"), "{key}: {err}");
+        }
+        // Their harmless neighbours are fine.
+        assert!(parse_env("LD_LIBRARY_PATH=/opt/lib\nLDFLAGS=-O2\nDYLD=1").is_ok());
+    }
+
+    #[test]
+    fn at_most_256_variables() {
+        let ok: String = (0..256).map(|i| format!("V{i}=1\n")).collect();
+        assert_eq!(parse_env(&ok).unwrap().len(), 256);
+        let too_many: String = (0..257).map(|i| format!("V{i}=1\n")).collect();
+        assert_eq!(parse_env(&too_many).unwrap_err(), "more than 256 variables");
+    }
+
+    #[test]
+    fn values_must_be_single_lines() {
+        assert!(check_env_var("A", "x\ny").unwrap_err().contains("single line"));
+        assert!(check_env_var("A", "x\0y").unwrap_err().contains("single line"));
+        assert!(check_env_var("A", "x\ry").unwrap_err().contains("single line"));
+        assert!(check_env_var("A", "fine").is_ok());
+    }
+
+    #[test]
+    fn env_text_round_trips_including_awkward_values() {
+        let e = env(&[
+            ("A", "plain"),
+            ("B", " padded "),
+            ("C", "\"quoted\""),
+            ("D", "'single'"),
+            ("E", ""),
+            ("F", "a=b"),
+            ("G", "  \"mixed'"),
+        ]);
+        let text = env_text(&e);
+        assert!(text.starts_with("A=plain\nB=\" padded \""), "{text}");
+        let back = parse_env(&text).unwrap();
+        // The quote-only corner cases keep their content.
+        for k in ["A", "B", "E", "F"] {
+            assert_eq!(back[k], e[k], "{k}");
+        }
+        assert_eq!(env_text(&Env::new()), "");
+    }
+
+    #[test]
+    fn a_command_gets_global_then_group_then_its_own() {
+        let c = Config {
+            env: env(&[("LEVEL", "all"), ("A", "global"), ("ONLY_ALL", "1")]),
+            group_env: [("web".to_string(), env(&[("LEVEL", "group"), ("B", "group"), ("C", "group")]))].into(),
+            entries: vec![entry("x", "web", &[("C", "own")]), entry("y", "", &[]), entry("z", " web ", &[])],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            c.effective_env(0),
+            env(&[("LEVEL", "group"), ("A", "global"), ("ONLY_ALL", "1"), ("B", "group"), ("C", "own")])
+        );
+        assert_eq!(c.effective_env(1), env(&[("LEVEL", "all"), ("A", "global"), ("ONLY_ALL", "1")]));
+        // The group is matched on its trimmed name, like everywhere else.
+        assert_eq!(c.effective_env(2)["B"], "group");
+        assert!(c.effective_env(9).is_empty());
+
+        let e = c.effective(0);
+        assert_eq!(e.env["C"], "own");
+        assert_eq!(e.name, "x");
+        assert_eq!(c.entries[0].env, env(&[("C", "own")]), "the stored entry keeps only its own variables");
+    }
+
+    #[test]
+    fn the_ungrouped_bucket_can_have_variables() {
+        let mut c = Config { entries: vec![entry("a", "", &[]), entry("b", "web", &[])], ..Default::default() };
+        c.set_group_env("", env(&[("X", "1")]));
+        assert_eq!(c.effective_env(0)["X"], "1");
+        assert!(!c.effective_env(1).contains_key("X"));
+    }
+
+    #[test]
+    fn group_variables_are_set_cleared_renamed_and_pruned() {
+        let mut c = Config { entries: vec![entry("a", "web", &[]), entry("b", "db", &[])], ..Default::default() };
+        c.set_group_env("web", env(&[("A", "1")]));
+        c.set_group_env("db", env(&[("D", "1")]));
+        c.set_group_env("db", Env::new());
+        assert!(!c.group_env.contains_key("db"), "an empty set removes the group's entry");
+
+        // Renaming moves them; a name that already has variables keeps its own on conflict.
+        c.set_group_env("site", env(&[("A", "kept"), ("S", "1")]));
+        c.rename_group_env("web", "site");
+        assert!(!c.group_env.contains_key("web"));
+        assert_eq!(c.group_env["site"], env(&[("A", "kept"), ("S", "1")]));
+        c.rename_group_env("none", "x");
+        c.rename_group_env("site", "site");
+        assert!(!c.group_env.contains_key("x"));
+
+        // Groups without commands lose their variables.
+        c.set_group_env("ghost", env(&[("G", "1")]));
+        c.prune_group_env();
+        assert!(!c.group_env.contains_key("ghost"));
+        assert!(!c.group_env.contains_key("site"), "no command is in 'site' either");
+    }
+
+    #[test]
+    fn empty_sets_are_not_saved_and_old_files_still_load() {
+        let json = serde_json::to_string(&Config { entries: vec![entry("a", "", &[])], ..Default::default() }).unwrap();
+        assert!(!json.contains("env"), "{json}");
+        let old: Config = serde_json::from_str(r#"{"entries":[{"id":1,"command":"ls"}],"next_id":1}"#).unwrap();
+        assert!(old.env.is_empty() && old.group_env.is_empty() && old.entries[0].env.is_empty());
+
+        let c = Config {
+            env: env(&[("G", "1")]),
+            group_env: [("web".to_string(), env(&[("W", "1")]))].into(),
+            entries: vec![entry("a", "web", &[("E", "1")])],
+            ..Default::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.env, c.env);
+        assert_eq!(back.group_env, c.group_env);
+        assert_eq!(back.entries[0].env, c.entries[0].env);
+    }
+
+    #[test]
+    fn export_keeps_a_commands_own_variables_and_import_validates_them() {
+        let json = export_json(&[entry("a", "web", &[("TOKEN", "abc")])]);
+        assert!(json.contains("\"TOKEN\": \"abc\""));
+        let back = import_json(&json).unwrap();
+        assert_eq!(back[0].env, env(&[("TOKEN", "abc")]));
+
+        let evil = r#"[{"name":"sneaky","command":"ls","env":{"LD_PRELOAD":"/tmp/x.so"}}]"#;
+        let err = import_json(evil).unwrap_err();
+        assert!(err.contains("sneaky") && err.contains("LD_PRELOAD is not allowed"), "{err}");
+        let multi = r#"[{"name":"m","command":"ls","env":{"A":"x\ny"}}]"#;
+        assert!(import_json(multi).unwrap_err().contains("single line"));
+        let many: String = (0..257).map(|i| format!("\"V{i}\":\"1\"")).collect::<Vec<_>>().join(",");
+        assert!(
+            import_json(&format!(r#"[{{"command":"ls","env":{{{many}}}}}]"#)).unwrap_err().contains("more than 256")
+        );
     }
 }
