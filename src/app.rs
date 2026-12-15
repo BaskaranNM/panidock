@@ -1,17 +1,15 @@
 use crate::ansi;
-use crate::agent;
+use crate::core::{Core, Editing, Effect, GroupAct, StatusKind, status_label};
 use crate::ctl;
 use crate::menu::{self, Action, Item};
 use egui_phosphor::regular as ic;
-use crate::model::{Config, Entry};
+use crate::model::Entry;
 use crate::runner::{self, Proc, Status, Stream};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, RichText, Shape, Stroke, TextStyle, Vec2,
+    text::{LayoutJob, TextFormat},
 };
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LOG_FONT: f32 = 12.5;
 const LOG_ROW_H: f32 = 17.0;
@@ -166,294 +164,76 @@ fn ibtn(ui: &mut egui::Ui, p: &Pal, icon: &str, tip: &str, kind: Kind, size: Vec
     btn_font(ui, p, icon, (size.y * 0.48).round(), kind, size).on_hover_text(tip)
 }
 
-struct Editing {
-    entry: Entry,
-    is_new: bool,
-}
+#[cfg(test)]
+use crate::model::Config;
+#[cfg(test)]
+use std::path::Path;
 
 pub struct App {
-    config: Config,
-    procs: Vec<Proc>,
-    selected: Option<usize>,
-    editing: Option<Editing>,
-    confirm_delete: Option<usize>,
-    collapsed: HashSet<String>,
-    renaming: Option<(String, String)>,
-    notice: Option<(String, Instant)>,
-    shared: Arc<ctl::Shared>,
-    confirm_quit: bool,
-    show_about: bool,
-    show_cli: bool,
-    /// Set once the user confirmed, so the follow-up close request goes through.
-    quit_ok: bool,
-    /// Whether the OS login entry exists (cached; checked at start and on every toggle).
-    login_enabled: bool,
+    core: Core,
 }
 
-#[derive(Clone, Copy)]
-enum GroupAct {
-    Start,
-    Stop,
-    Restart,
+impl std::ops::Deref for App {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
 }
 
 impl App {
     pub fn new(ctx: &egui::Context) -> Self {
-        let mut config = Config::load();
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
-        apply_theme(ctx, config.theme);
-        let procs: Vec<Proc> = config.entries.iter().map(|_| Proc::new()).collect();
-        for (e, p) in config.entries.iter().zip(&procs) {
-            if e.autostart {
-                p.start(e);
-            }
-        }
-        let selected = if config.entries.is_empty() { None } else { Some(0) };
-        let shared = Arc::new(ctl::Shared::default());
         let repaint = ctx.clone();
-        if let Err(e) = ctl::serve(shared.clone(), ctl::info_path(), move || repaint.request_repaint()) {
-            eprintln!("panidock: control channel unavailable: {e}");
-        }
-        // A config that had to be set aside matters more than the skill notice.
-        let notice = config
-            .take_warning()
-            .or_else(|| crate::agent::auto_install().map(|_| "Installed the Claude Code skill for panidock".to_string()))
-            .map(|m| (m, Instant::now()));
-        App {
-            login_enabled: crate::login::is_enabled(),
-            notice,
-            shared,
-            confirm_quit: false,
-            show_about: false,
-            show_cli: false,
-            quit_ok: false,
-            config,
-            procs,
-            selected,
-            editing: None,
-            confirm_delete: None,
-            collapsed: HashSet::new(),
-            renaming: None,
-        }
+        let core = Core::new(move || repaint.request_repaint());
+        apply_theme(ctx, core.config.theme);
+        App { core }
     }
 
     /// An `App` with the same state as `new` but no disk, network or control-channel access.
     #[cfg(test)]
     pub(crate) fn for_test(config: Config) -> Self {
-        let procs: Vec<Proc> = config.entries.iter().map(|_| Proc::new()).collect();
-        let selected = if config.entries.is_empty() { None } else { Some(0) };
-        App {
-            login_enabled: false,
-            notice: None,
-            shared: Arc::new(ctl::Shared::default()),
-            confirm_quit: false,
-            show_about: false,
-            show_cli: false,
-            quit_ok: false,
-            config,
-            procs,
-            selected,
-            editing: None,
-            confirm_delete: None,
-            collapsed: HashSet::new(),
-            renaming: None,
+        App { core: Core::for_test(config) }
+    }
+
+    fn apply(&self, ctx: &egui::Context, effect: Effect) {
+        match effect {
+            Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Effect::Focus => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+            Effect::ApplyTheme(pref) => apply_theme(ctx, pref),
         }
     }
+}
 
-    fn commit_edit(&mut self) {
-        let Some(Editing { mut entry, is_new }) = self.editing.take() else { return };
-        entry.name = crate::model::clean_label(&entry.name);
-        entry.group = crate::model::clean_label(&entry.group);
-        // An entry moved into a collapsed group would otherwise vanish from the list.
-        self.collapsed.remove(&entry.group);
-        if entry.name.is_empty() {
-            entry.name = entry.command.split_whitespace().next().unwrap_or("command").to_string();
-        }
-        if is_new {
-            entry.id = self.config.new_id();
-            self.config.entries.push(entry);
-            self.procs.push(Proc::new());
-            self.selected = Some(self.config.entries.len() - 1);
-        } else if let Some(slot) = self.config.entries.iter_mut().find(|e| e.id == entry.id) {
-            *slot = entry;
-        }
-        self.config.save();
-        self.publish_entries();
+/// One log line as a single-row layout, with ANSI colors applied over `default`.
+fn log_job(text: &str, font: &FontId, default: Color32, dark: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for seg in ansi::parse(text, dark) {
+        let color = seg.color.map_or(default, |c| Color32::from_rgb(c.0, c.1, c.2));
+        job.append(&seg.text, 0.0, TextFormat::simple(font.clone(), color));
     }
-
-    /// Mirror entries to the control channel and surface what agents did.
-    fn sync_control(&mut self) {
-        self.publish_entries();
-        let notices: Vec<String> = std::mem::take(&mut *self.shared.notices.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(last) = notices.into_iter().last() {
-            self.say(last);
-        }
-    }
-
-    /// Make the control channel see the current entries right away; a CLI `start` between an
-    /// edit and the next frame must not run the old command or a deleted entry.
-    fn publish_entries(&self) {
-        *self.shared.entries.lock().unwrap_or_else(|e| e.into_inner()) =
-            self.config.entries.iter().cloned().zip(self.procs.iter().cloned()).collect();
-    }
-
-    fn say(&mut self, msg: impl Into<String>) {
-        self.notice = Some((msg.into(), Instant::now()));
-    }
-
-    fn group_indices(&self, group: &str) -> Vec<usize> {
-        (0..self.config.entries.len()).filter(|&i| self.config.entries[i].group.trim() == group).collect()
-    }
-
-    fn group_apply(&mut self, group: &str, act: GroupAct) {
-        for i in self.group_indices(group) {
-            let e = &self.config.entries[i];
-            match act {
-                GroupAct::Start => self.procs[i].start(e),
-                GroupAct::Stop => self.procs[i].stop(),
-                GroupAct::Restart => self.procs[i].restart(e),
-            }
-        }
-    }
-
-    fn rename_group(&mut self, old: &str, new: &str) {
-        let new = crate::model::clean_label(new);
-        for e in self.config.entries.iter_mut().filter(|e| e.group.trim() == old) {
-            e.group = new.clone();
-        }
-        if self.collapsed.remove(old) {
-            self.collapsed.insert(new);
-        }
-        self.config.save();
-        self.publish_entries();
-    }
-
-    /// Default file name offered by the export dialog.
-    fn export_file_name(group: Option<&str>) -> String {
-        match group {
-            Some(g) if !g.is_empty() => {
-                // A group name is free text; keep the suggested file name portable.
-                let safe: String = g
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '-' })
-                    .collect();
-                format!("panidock-{}.json", safe.trim())
-            }
-            _ => "panidock-commands.json".to_string(),
-        }
-    }
-
-    /// Ask where to save, then export every command, or only one group (`Some("")` is the
-    /// ungrouped bucket).
-    fn export(&mut self, group: Option<&str>) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(Self::export_file_name(group))
-            .add_filter("JSON", &["json"])
-            .save_file()
-        else {
-            return;
-        };
-        self.export_to(&path, group);
-    }
-
-    fn export_to(&mut self, path: &Path, group: Option<&str>) {
-        let entries: Vec<&Entry> = self
-            .config
-            .entries
-            .iter()
-            .filter(|e| group.is_none_or(|g| e.group.trim() == g))
-            .collect();
-        let count = entries.len();
-        let json = crate::model::export_json(entries);
-        match std::fs::write(path, json) {
-            Ok(()) => self.say(format!("Exported {count} to {}", path.display())),
-            Err(e) => self.say(format!("Export failed: {e}")),
-        }
-    }
-
-    /// Ask which file to load, then import it.
-    fn import(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() else { return };
-        self.import_from(&path);
-    }
-
-    fn import_from(&mut self, path: &Path) {
-        let parsed = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| crate::model::import_json_counted(&t));
-        let (incoming, cleared) = match parsed {
-            Ok(v) => v,
-            Err(e) => return self.say(format!("Import failed: {e}")),
-        };
-        let (mut added, mut skipped) = (0, 0);
-        for mut e in incoming {
-            let dup = self.config.entries.iter().any(|x| {
-                x.name == e.name && x.command == e.command && x.cwd == e.cwd && x.group.trim() == e.group
-            });
-            if dup {
-                skipped += 1;
-                continue;
-            }
-            e.id = self.config.new_id();
-            self.config.entries.push(e);
-            self.procs.push(Proc::new());
-            added += 1;
-        }
-        if self.selected.is_none() && !self.config.entries.is_empty() {
-            self.selected = Some(0);
-        }
-        self.config.save();
-        self.publish_entries();
-        let mut msg = format!("Imported {added}, skipped {skipped} duplicate{}", if skipped == 1 { "" } else { "s" });
-        if cleared > 0 {
-            // Imported commands never start by themselves; say so, so it is not a surprise.
-            msg.push_str(&format!("; start-on-open and auto-restart are off for {cleared}"));
-        }
-        self.say(msg);
-    }
-
-    fn delete(&mut self, idx: usize) {
-        self.procs[idx].stop();
-        self.config.entries.remove(idx);
-        self.procs.remove(idx);
-        self.selected = match self.selected {
-            _ if self.config.entries.is_empty() => None,
-            Some(s) if s >= idx => Some(s.saturating_sub(1).min(self.config.entries.len() - 1)),
-            other => other,
-        };
-        self.config.save();
-        self.publish_entries();
-    }
+    job
 }
 
 fn status_view(p: &Pal, status: &Status) -> (Color32, String) {
-    match status {
-        Status::Stopped => (p.overlay, "Stopped".into()),
-        Status::Running { pid, since } => {
-            (p.green, format!("Running · pid {pid} · {}", fmt_duration(since.elapsed())))
-        }
-        Status::Stopping => (p.amber, "Stopping".into()),
-        Status::Restarting => (p.amber, "Restarting".into()),
-        Status::Exited(Some(0)) => (p.overlay, "Exited · code 0".into()),
-        Status::Exited(Some(c)) => (p.red, format!("Exited · code {c}")),
-        Status::Exited(None) => (p.red, "Exited · signal".into()),
-        Status::Failed(e) => {
-            let short: String = e.chars().take(48).collect();
-            (p.red, format!("Failed · {short}"))
-        }
-    }
+    let (kind, label) = status_label(status);
+    let color = match kind {
+        StatusKind::Idle => p.overlay,
+        StatusKind::Good => p.green,
+        StatusKind::Busy => p.amber,
+        StatusKind::Bad => p.red,
+    };
+    (color, label)
 }
 
-fn fmt_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m {}s", s / 60, s % 60),
-        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
-    }
-}
 
 /// A row in a ⋯ popup: icon, label, returns true when clicked.
 fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {
@@ -494,21 +274,20 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            crate::macmenu::sync_theme(self.config.theme);
-            crate::macmenu::sync_login(self.login_enabled);
+            crate::macmenu::sync_theme(self.core.config.theme);
+            crate::macmenu::sync_login(self.core.login_enabled);
         }
 
         // The macOS menu, Cmd+Q and the Dock quit without a window close; macquit blocks those.
         #[cfg(target_os = "macos")]
         if crate::macquit::REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            self.confirm_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let effect = self.core.quit_blocked();
+            self.apply(ctx, effect);
         }
 
         // Closing the window stops every command, so ask first when any is running.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && self.procs.iter().any(Proc::is_active) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.core.close_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_quit = true;
         }
 
         if !cfg!(target_os = "macos") {
@@ -522,8 +301,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Panidock").heading().color(p.blue).strong());
-                    let running = self.procs.iter().filter(|pr| matches!(pr.status(), Status::Running { .. })).count();
-                    pill(ui, format!("{running}/{} running", self.procs.len()), if running > 0 { p.green } else { p.overlay });
+                    let running = self.core.procs.iter().filter(|pr| matches!(pr.status(), Status::Running { .. })).count();
+                    pill(ui, format!("{running}/{} running", self.core.procs.len()), if running > 0 { p.green } else { p.overlay });
 
                     end_row(ui, TOP_BTN.y, |ui| {
                         if btn_font(ui, &p, &format!("{}  Add", ic::PLUS), 14.0, Kind::Fill(p.blue), Vec2::new(84.0, TOP_BTN.y))
@@ -533,7 +312,7 @@ impl App {
                             menu::push(Action::NewCommand);
                         }
                         // One toggle like the rows and groups: Stop once everything runs, else Start the rest.
-                        let all_active = !self.procs.is_empty() && self.procs.iter().all(Proc::is_active);
+                        let all_active = !self.core.procs.is_empty() && self.core.procs.iter().all(Proc::is_active);
                         if all_active {
                             if ibtn(ui, &p, ic::STOP, "Stop all commands", Kind::Fill(p.red), TOP_BTN).clicked() {
                                 menu::push(Action::StopAll);
@@ -565,19 +344,17 @@ impl App {
     }
 
     fn log_view(&mut self, ui: &mut egui::Ui, p: &Pal) {
-        if self.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(8)) {
-            self.notice = None;
+        self.core.expire_notice();
+        if let Some(msg) = self.core.notice_text() {
+            pill(ui, msg, p.blue);
         }
-        if let Some((msg, _)) = &self.notice {
-            pill(ui, msg.clone(), p.blue);
-        }
-        let Some(idx) = self.selected.filter(|&i| i < self.procs.len()) else {
+        let Some(idx) = self.core.selected.filter(|&i| i < self.core.procs.len()) else {
             ui.label(RichText::new("Select a command to see its output.").color(p.overlay));
             return;
         };
-        let proc = self.procs[idx].clone();
+        let proc = self.core.procs[idx].clone();
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(format!("Output  ·  {}", self.config.entries[idx].name)).strong().color(p.text)).truncate());
+            ui.add(egui::Label::new(RichText::new(format!("Output  ·  {}", self.core.config.entries[idx].name)).strong().color(p.text)).truncate());
             if proc.is_active() {
                 pill(ui, "live", p.green);
             }
@@ -614,7 +391,7 @@ impl App {
                             ui.set_height(LOG_ROW_H);
                             ui.spacing_mut().item_spacing.x = 10.0;
                             ui.label(RichText::new(tag).font(FontId::monospace(10.5)).color(tag_color));
-                            let job = ansi::layout(text, font.clone(), text_color, p.dark);
+                            let job = log_job(text, &font, text_color, p.dark);
                             ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                         });
                         if *stream == Stream::Err {
@@ -627,7 +404,7 @@ impl App {
     }
 
     fn command_list(&mut self, ui: &mut egui::Ui, p: &Pal) {
-        if self.config.entries.is_empty() {
+        if self.core.config.entries.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
                 ui.label(RichText::new("No commands yet").size(18.0).strong().color(p.text));
@@ -649,17 +426,17 @@ impl App {
         let mut add_to: Option<String> = None;
         let mut export_group: Option<String> = None;
 
-        let groups = self.config.group_names();
+        let groups = self.core.config.group_names();
         let show_headers = groups.len() > 1 || groups.first().is_some_and(|g| !g.is_empty());
 
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             for g in &groups {
                 let idxs = self.group_indices(g);
-                let collapsed = show_headers && self.collapsed.contains(g);
+                let collapsed = show_headers && self.core.collapsed.contains(g);
 
                 if show_headers {
-                    let running = idxs.iter().filter(|&&i| matches!(self.procs[i].status(), Status::Running { .. })).count();
-                    let all_active = !idxs.is_empty() && idxs.iter().all(|&i| self.procs[i].is_active());
+                    let running = idxs.iter().filter(|&&i| matches!(self.core.procs[i].status(), Status::Running { .. })).count();
+                    let all_active = !idxs.is_empty() && idxs.iter().all(|&i| self.core.procs[i].is_active());
                     ui.horizontal(|ui| {
                         end_row(ui, 30.0, |ui| {
                             let more = ibtn(ui, p, ic::DOTS_THREE, "More", Kind::Plain, HDR_BTN);
@@ -705,11 +482,11 @@ impl App {
                 }
 
                 for &i in &idxs {
-                    let e = &self.config.entries[i];
-                    let proc = &self.procs[i];
+                    let e = &self.core.config.entries[i];
+                    let proc = &self.core.procs[i];
                     let (color, label) = status_view(p, &proc.status());
                     let active = proc.is_active();
-                    let is_selected = self.selected == Some(i);
+                    let is_selected = self.core.selected == Some(i);
 
                     let mut more_clicked = false;
                     let row = egui::Frame::new()
@@ -781,36 +558,36 @@ impl App {
         });
 
         if let Some(i) = select {
-            self.selected = Some(i);
+            self.core.selected = Some(i);
         }
         if let Some(i) = start {
-            self.selected = Some(i);
-            self.procs[i].start(&self.config.entries[i]);
+            self.core.selected = Some(i);
+            self.core.procs[i].start(&self.core.config.entries[i]);
         }
         if let Some(i) = stop {
-            self.procs[i].stop();
+            self.core.procs[i].stop();
         }
         if let Some(i) = restart {
-            self.selected = Some(i);
-            self.procs[i].restart(&self.config.entries[i]);
+            self.core.selected = Some(i);
+            self.core.procs[i].restart(&self.core.config.entries[i]);
         }
         if let Some(i) = edit {
-            self.editing = Some(Editing { entry: self.config.entries[i].clone(), is_new: false });
+            self.core.editing = Some(Editing { entry: self.core.config.entries[i].clone(), is_new: false });
         }
         if let Some(i) = delete {
-            self.confirm_delete = Some(i);
+            self.core.confirm_delete = Some(i);
         }
         if let Some((act, g)) = group_act {
             self.group_apply(&g, act);
         }
-        if let Some(g) = toggle && !self.collapsed.remove(&g) {
-            self.collapsed.insert(g);
+        if let Some(g) = toggle && !self.core.collapsed.remove(&g) {
+            self.core.collapsed.insert(g);
         }
         if let Some(g) = rename {
-            self.renaming = Some((g.clone(), g));
+            self.core.renaming = Some((g.clone(), g));
         }
         if let Some(g) = add_to {
-            self.editing = Some(Editing { entry: Entry { group: g, ..Default::default() }, is_new: true });
+            self.core.editing = Some(Editing { entry: Entry { group: g, ..Default::default() }, is_new: true });
         }
         if let Some(g) = export_group {
             self.export(Some(&g));
@@ -818,8 +595,8 @@ impl App {
     }
 
     fn edit_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        let groups: Vec<String> = self.config.group_names().into_iter().filter(|g| !g.is_empty()).collect();
-        let Some(ed) = self.editing.as_mut() else { return };
+        let groups: Vec<String> = self.core.config.group_names().into_iter().filter(|g| !g.is_empty()).collect();
+        let Some(ed) = self.core.editing.as_mut() else { return };
         let (mut save, mut cancel) = (false, false);
         let title = if ed.is_new { "Add command" } else { "Edit command" };
         dialog(p, title).show(ctx, |ui| {
@@ -879,14 +656,14 @@ impl App {
         if save {
             self.commit_edit();
         } else if cancel {
-            self.editing = None;
+            self.core.editing = None;
         }
     }
 
     fn delete_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        let Some(idx) = self.confirm_delete else { return };
-        let Some(entry) = self.config.entries.get(idx) else {
-            self.confirm_delete = None;
+        let Some(idx) = self.core.confirm_delete else { return };
+        let Some(entry) = self.core.config.entries.get(idx) else {
+            self.core.confirm_delete = None;
             return;
         };
         let name = entry.name.clone();
@@ -906,63 +683,13 @@ impl App {
             });
         });
         if done {
-            self.confirm_delete = None;
+            self.core.confirm_delete = None;
         }
     }
 
     pub(crate) fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
-        match action {
-            // One editor at a time: a second "new" must not throw away what is being typed.
-            Action::NewCommand if self.editing.is_none() => {
-                self.editing = Some(Editing { entry: Entry::default(), is_new: true })
-            }
-            Action::NewCommand => {}
-            Action::ToggleLogin => {
-                let (enabled, msg) = crate::login::toggle();
-                self.login_enabled = enabled;
-                self.say(msg);
-            }
-            Action::Import => self.import(),
-            Action::ExportAll => self.export(None),
-            Action::StartAll => self.all_apply(GroupAct::Start),
-            Action::StopAll => self.all_apply(GroupAct::Stop),
-            Action::RestartAll => self.all_apply(GroupAct::Restart),
-            Action::ThemeSystem | Action::ThemeLight | Action::ThemeDark => {
-                self.config.theme = action.theme().unwrap_or(0);
-                apply_theme(ctx, self.config.theme);
-                self.config.save();
-            }
-            Action::InstallSkill | Action::RemoveSkill => {
-                let msg = match agent::claude_dir() {
-                    Some(dir) => agent::setup_message(&dir, action == Action::RemoveSkill),
-                    None => "Cannot find your home folder".to_string(),
-                };
-                self.say(msg);
-            }
-            Action::CliHelp => self.show_cli = true,
-            Action::About => self.show_about = true,
-            Action::Quit => self.request_quit(ctx),
-        }
-    }
-
-    fn all_apply(&mut self, act: GroupAct) {
-        for (e, pr) in self.config.entries.iter().zip(&self.procs) {
-            match act {
-                GroupAct::Start => pr.start(e),
-                GroupAct::Stop => pr.stop(),
-                GroupAct::Restart => pr.restart(e),
-            }
-        }
-    }
-
-    /// Quit now, or ask first when commands are still running.
-    fn request_quit(&mut self, ctx: &egui::Context) {
-        if !self.quit_ok && self.procs.iter().any(Proc::is_active) {
-            self.confirm_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        } else {
-            self.quit_ok = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        for effect in self.core.dispatch(action) {
+            self.apply(ctx, effect);
         }
     }
 
@@ -979,8 +706,8 @@ impl App {
                             }
                             Item::Act(a, label) => {
                                 let clicked = match (a.theme(), *a) {
-                                    (Some(t), _) => ui.selectable_label(self.config.theme == t, *label).clicked(),
-                                    (None, Action::ToggleLogin) => ui.selectable_label(self.login_enabled, *label).clicked(),
+                                    (Some(t), _) => ui.selectable_label(self.core.config.theme == t, *label).clicked(),
+                                    (None, Action::ToggleLogin) => ui.selectable_label(self.core.login_enabled, *label).clicked(),
                                     (None, _) => ui.button(*label).clicked(),
                                 };
                                 if clicked {
@@ -996,7 +723,7 @@ impl App {
     }
 
     fn about_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        if !self.show_about {
+        if !self.core.show_about {
             return;
         }
         let mut close = false;
@@ -1013,12 +740,12 @@ impl App {
             });
         });
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_about = false;
+            self.core.show_about = false;
         }
     }
 
     fn cli_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        if !self.show_cli {
+        if !self.core.show_cli {
             return;
         }
         let mut close = false;
@@ -1034,30 +761,18 @@ impl App {
             });
         });
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_cli = false;
+            self.core.show_cli = false;
         }
     }
 
     fn quit_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        if !self.confirm_quit {
+        if !self.core.confirm_quit {
             return;
         }
-        let names: Vec<String> = self
-            .config
-            .entries
-            .iter()
-            .zip(&self.procs)
-            .filter(|(_, pr)| pr.is_active())
-            .map(|(e, _)| e.name.clone())
-            .collect();
-        if names.is_empty() {
-            // Only commands that are already gone from the list (still dying) held the quit back;
-            // there is nothing left to ask about.
-            self.confirm_quit = false;
-            self.quit_ok = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
+        let names = match self.core.quit_check() {
+            Ok(names) => names,
+            Err(effect) => return self.apply(ctx, effect),
+        };
         let (mut quit, mut cancel) = (false, false);
         let count = names.len();
         dialog(p, "Quit Panidock").show(ctx, |ui| {
@@ -1084,15 +799,15 @@ impl App {
             cancel = true;
         }
         if quit {
-            self.quit_ok = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let effect = self.core.confirm_quit_now();
+            self.apply(ctx, effect);
         } else if cancel {
-            self.confirm_quit = false;
+            self.core.cancel_quit();
         }
     }
 
     fn rename_window(&mut self, ctx: &egui::Context, p: &Pal) {
-        let Some((old, new)) = self.renaming.as_mut() else { return };
+        let Some((old, new)) = self.core.renaming.as_mut() else { return };
         let (mut ok, mut cancel) = (false, false);
         dialog(p, "Rename group").show(ctx, |ui| {
             ui.set_width(380.0);
@@ -1109,11 +824,11 @@ impl App {
             });
         });
         if ok {
-            if let Some((old, new)) = self.renaming.take() {
+            if let Some((old, new)) = self.core.renaming.take() {
                 self.rename_group(&old, &new);
             }
         } else if cancel {
-            self.renaming = None;
+            self.core.renaming = None;
         }
     }
 }
@@ -1161,7 +876,9 @@ fn dialog_title(ui: &mut egui::Ui, p: &Pal, title: &str, subtitle: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Config;
     use crate::testutil::{lock, temp_dir};
+    use std::time::Instant;
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportEvent, ViewportId};
 
     // ---------- builders ----------
@@ -1386,19 +1103,20 @@ mod tests {
         assert_eq!(label, format!("Failed · {}", "y".repeat(48)));
     }
 
+
     #[test]
-    fn fmt_duration_boundaries() {
-        let f = |s| fmt_duration(Duration::from_secs(s));
-        assert_eq!(f(0), "0s");
-        assert_eq!(f(59), "59s");
-        assert_eq!(f(60), "1m 0s");
-        assert_eq!(f(125), "2m 5s");
-        assert_eq!(f(3599), "59m 59s");
-        assert_eq!(f(3600), "1h 0m");
-        assert_eq!(f(3661), "1h 1m");
-        assert_eq!(f(90_000), "25h 0m");
-        // sub-second precision is dropped
-        assert_eq!(fmt_duration(Duration::from_millis(59_999)), "59s");
+    fn log_job_applies_segment_colors_over_the_default_and_never_wraps() {
+        let font = FontId::monospace(12.0);
+        let d = Color32::from_rgb(9, 9, 9);
+        let job = log_job("a\x1b[31mb\x1b[0mc", &font, d, true);
+        assert_eq!(job.text, "abc");
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[0].format.color, d);
+        assert_eq!(job.sections[1].format.color, Color32::from_rgb(0xf3, 0x8b, 0xa8));
+        assert_eq!(job.sections[2].format.color, d);
+        assert_eq!(job.sections[0].format.font_id, font);
+        assert_eq!(job.wrap.max_width, f32::INFINITY);
+        assert!(log_job("", &font, d, false).sections.is_empty());
     }
 
     #[test]
@@ -1460,369 +1178,27 @@ mod tests {
 
     // ---------- state methods ----------
 
-    #[test]
-    fn sync_control_publishes_entries_and_shows_the_latest_notice() {
-        let mut app = app_of(vec![ent("a", "x", ""), ent("b", "y", "g")]);
-        app.shared.notices.lock().unwrap().extend(["first".to_string(), "second".to_string()]);
-        app.sync_control();
-        {
-            let shared = app.shared.entries.lock().unwrap();
-            assert_eq!(shared.len(), 2);
-            assert_eq!(shared[1].0.name, "b");
-        }
-        assert_eq!(app.notice.as_ref().map(|n| n.0.as_str()), Some("second"));
-        assert!(app.shared.notices.lock().unwrap().is_empty(), "notices are drained");
 
-        // nothing new: the visible notice is left alone and the entry mirror follows edits
-        app.config.entries.pop();
-        app.procs.pop();
-        app.sync_control();
-        assert_eq!(app.shared.entries.lock().unwrap().len(), 1);
-        assert_eq!(app.notice.as_ref().map(|n| n.0.as_str()), Some("second"));
-    }
 
-    #[test]
-    fn group_indices_match_trimmed_group_names() {
-        let app = app_of(vec![ent("a", "x", "web"), ent("b", "x", "  web "), ent("c", "x", "db"), ent("d", "x", "")]);
-        assert_eq!(app.group_indices("web"), vec![0, 1]);
-        assert_eq!(app.group_indices("db"), vec![2]);
-        assert_eq!(app.group_indices(""), vec![3]);
-        assert!(app.group_indices("nope").is_empty());
-    }
 
-    #[test]
-    fn group_apply_starts_restarts_and_stops_only_that_group() {
-        let mut h = H::of(vec![
-            ent("a", "sleep 30", "web"),
-            ent("b", "sleep 30", " web "),
-            ent("c", "sleep 30", "db"),
-            ent("d", "sleep 30", ""),
-        ]);
-        h.app.group_apply("web", GroupAct::Start);
-        assert!(running(&h.app.procs[0].status()) && running(&h.app.procs[1].status()));
-        assert_eq!(h.app.procs[2].status(), Status::Stopped);
-        assert_eq!(h.app.procs[3].status(), Status::Stopped);
 
-        let (p0, p1) = (pid_of(&h.app.procs[0]), pid_of(&h.app.procs[1]));
-        h.app.group_apply("web", GroupAct::Restart);
-        wait_for(&h.app.procs[0], |s| matches!(s, Status::Running { pid, .. } if *pid != p0));
-        wait_for(&h.app.procs[1], |s| matches!(s, Status::Running { pid, .. } if *pid != p1));
-        assert_eq!(h.app.procs[2].status(), Status::Stopped);
 
-        h.app.group_apply("web", GroupAct::Stop);
-        wait_for(&h.app.procs[0], |s| *s == Status::Stopped);
-        wait_for(&h.app.procs[1], |s| *s == Status::Stopped);
 
-        // the ungrouped bucket is addressed with ""
-        h.app.group_apply("", GroupAct::Start);
-        assert!(running(&h.app.procs[3].status()));
-        assert_eq!(h.app.procs[0].status(), Status::Stopped);
-    }
 
-    #[test]
-    fn rename_group_renames_entries_and_moves_collapsed_state() {
-        let dir = temp_dir("rename");
-        let store = dir.join("c.json");
-        let mut app = App::for_test(cfg(vec![ent("a", "x", "old"), ent("b", "x", " old "), ent("c", "x", "other"), ent("d", "x", "")]).with_store(store.clone()));
-        app.collapsed.insert("old".into());
-        app.collapsed.insert("other".into());
 
-        app.rename_group("old", "  fresh ");
-        let groups: Vec<&str> = app.config.entries.iter().map(|e| e.group.as_str()).collect();
-        assert_eq!(groups, vec!["fresh", "fresh", "other", ""]);
-        assert!(app.collapsed.contains("fresh") && !app.collapsed.contains("old"));
-        assert!(app.collapsed.contains("other"));
 
-        // persisted
-        let saved = Config::load_from([store.clone()]);
-        assert_eq!(saved.entries[0].group, "fresh");
-
-        // "other" was collapsed too, so its collapsed state follows it
-        app.rename_group("other", "renamed");
-        assert!(app.collapsed.contains("renamed") && !app.collapsed.contains("other"));
-
-        // a group that was not collapsed does not become collapsed
-        app.rename_group("renamed", "plain");
-        app.collapsed.clear();
-        app.rename_group("plain", "calm");
-        assert!(app.collapsed.is_empty());
-        app.collapsed.insert("fresh".into());
-
-        // renaming to blank moves the entries to the ungrouped bucket
-        app.rename_group("fresh", "   ");
-        assert_eq!(app.config.group_names(), vec!["calm".to_string(), String::new()]);
-        assert!(app.collapsed.contains("") && !app.collapsed.contains("fresh"), "collapsed state follows the rename");
-    }
-
-    #[test]
-    fn commit_edit_adds_a_new_entry_and_selects_it() {
-        let dir = temp_dir("commit-new");
-        let store = dir.join("c.json");
-        let mut app = App::for_test(cfg(vec![ent("a", "x", "")]).with_store(store.clone()));
-        app.editing = Some(Editing {
-            entry: Entry { name: "  tunnel  ".into(), command: "ssh -N host".into(), group: "  db ".into(), ..Default::default() },
-            is_new: true,
-        });
-        app.commit_edit();
-        assert!(app.editing.is_none());
-        assert_eq!(app.config.entries.len(), 2);
-        assert_eq!(app.procs.len(), 2, "a Proc is created alongside the entry");
-        let e = &app.config.entries[1];
-        assert_eq!((e.name.as_str(), e.group.as_str(), e.id), ("tunnel", "db", 2));
-        assert_eq!(app.selected, Some(1));
-        // saved to disk
-        let saved = Config::load_from([store]);
-        assert_eq!(saved.entries.len(), 2);
-        assert_eq!(saved.next_id, 2);
-    }
-
-    #[test]
-    fn commit_edit_derives_a_blank_name_from_the_command() {
-        let mut app = app_of(vec![]);
-        app.editing = Some(Editing { entry: ent("   ", "  npm run dev --port 3000", ""), is_new: true });
-        app.commit_edit();
-        assert_eq!(names(&app), vec!["npm"]);
-        assert_eq!(app.selected, Some(0));
-
-        // a command with nothing to take a word from falls back to a literal
-        app.editing = Some(Editing { entry: ent("", "   ", ""), is_new: true });
-        app.commit_edit();
-        assert_eq!(names(&app), vec!["npm", "command"]);
-    }
-
-    #[test]
-    fn commit_edit_replaces_an_existing_entry_by_id() {
-        let mut app = app_of(vec![ent("a", "one", ""), ent("b", "two", ""), ent("c", "three", "")]);
-        app.selected = Some(2);
-        let mut changed = app.config.entries[1].clone();
-        changed.name = " renamed ".into();
-        changed.command = "two --flag".into();
-        changed.group = " g ".into();
-        app.editing = Some(Editing { entry: changed, is_new: false });
-        app.commit_edit();
-        assert_eq!(app.config.entries.len(), 3);
-        assert_eq!(app.procs.len(), 3);
-        let e = &app.config.entries[1];
-        assert_eq!((e.name.as_str(), e.command.as_str(), e.group.as_str(), e.id), ("renamed", "two --flag", "g", 2));
-        assert_eq!(app.selected, Some(2), "editing does not move the selection");
-        assert_eq!(app.config.next_id, 3, "no id is consumed by an edit");
-    }
-
-    #[test]
-    fn commit_edit_ignores_a_stale_edit_and_a_missing_editor() {
-        let mut app = app_of(vec![ent("a", "one", "")]);
-        app.commit_edit(); // nothing being edited
-        assert_eq!(app.config.entries.len(), 1);
-        // the entry vanished while the dialog was open (id no longer present)
-        app.editing = Some(Editing { entry: Entry { id: 99, ..ent("ghost", "boo", "") }, is_new: false });
-        app.commit_edit();
-        assert_eq!(names(&app), vec!["a"]);
-        assert!(app.editing.is_none());
-    }
-
-    #[test]
-    fn delete_adjusts_the_selection() {
-        // (entries, selected before, index deleted, selected after)
-        let cases: [(usize, Option<usize>, usize, Option<usize>); 9] = [
-            (4, Some(2), 2, Some(1)), // selected middle entry deleted -> the one above
-            (4, Some(0), 0, Some(0)), // selected first deleted -> the new first
-            (4, Some(3), 3, Some(2)), // selected last deleted -> the new last
-            (4, Some(3), 1, Some(2)), // an earlier row deleted -> still the same entry
-            (4, Some(1), 3, Some(1)), // a later row deleted -> unchanged
-            (4, Some(0), 2, Some(0)),
-            (4, None, 1, None),       // nothing selected stays so
-            (1, Some(0), 0, None),    // the only entry
-            (1, None, 0, None),
-        ];
-        for (n, before, del, after) in cases {
-            let entries: Vec<Entry> = (0..n).map(|i| ent(&format!("e{i}"), "x", "")).collect();
-            let mut app = app_of(entries);
-            app.selected = before;
-            let removed = format!("e{del}");
-            app.delete(del);
-            assert_eq!(app.selected, after, "n={n} selected={before:?} delete={del}");
-            assert_eq!(app.config.entries.len(), n - 1);
-            assert_eq!(app.procs.len(), n - 1);
-            assert!(!names(&app).contains(&removed.as_str()));
-            if let Some(s) = app.selected {
-                assert!(s < app.config.entries.len(), "selection must stay in range");
-            }
-        }
-    }
-
-    #[test]
-    fn delete_stops_the_command_and_persists() {
-        let dir = temp_dir("delete");
-        let store = dir.join("c.json");
-        let mut h = H::new(App::for_test(cfg(vec![ent("a", "sleep 30", ""), ent("b", "x", "")]).with_store(store.clone())));
-        h.app.procs[0].start(&h.app.config.entries[0]);
-        let doomed = h.app.procs[0].clone();
-        assert!(running(&doomed.status()));
-        h.app.delete(0);
-        wait_for(&doomed, |s| *s == Status::Stopped);
-        assert_eq!(Config::load_from([store]).entries.len(), 1);
-        assert_eq!(names(&h.app), vec!["b"]);
-    }
 
     // ---------- export / import ----------
 
-    #[test]
-    fn export_file_name_depends_on_the_group() {
-        assert_eq!(App::export_file_name(None), "panidock-commands.json");
-        assert_eq!(App::export_file_name(Some("")), "panidock-commands.json");
-        assert_eq!(App::export_file_name(Some("db")), "panidock-db.json");
-    }
 
-    fn sample() -> App {
-        app_of(vec![ent("a", "cmd a", "web"), ent("b", "cmd b", " web "), ent("c", "cmd c", "db"), ent("d", "cmd d", "")])
-    }
 
-    fn read_export(path: &Path) -> Vec<Entry> {
-        crate::model::import_json(&std::fs::read_to_string(path).unwrap()).unwrap()
-    }
 
-    #[test]
-    fn export_all_writes_every_entry_without_ids() {
-        let dir = temp_dir("export-all");
-        let path = dir.join("all.json");
-        let mut app = sample();
-        app.export_to(&path, None);
-        let got = read_export(&path);
-        assert_eq!(got.len(), 4);
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"id\""));
-        assert_eq!(app.notice.as_ref().unwrap().0, format!("Exported 4 to {}", path.display()));
-    }
 
-    #[test]
-    fn export_one_group_and_the_ungrouped_bucket() {
-        let dir = temp_dir("export-group");
-        let mut app = sample();
 
-        let web = dir.join("web.json");
-        app.export_to(&web, Some("web"));
-        let got = read_export(&web);
-        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 2 to "));
 
-        let none = dir.join("none.json");
-        app.export_to(&none, Some(""));
-        let got = read_export(&none);
-        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["d"]);
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 1 to "));
 
-        // a group nobody is in exports an empty list rather than failing
-        let empty = dir.join("empty.json");
-        app.export_to(&empty, Some("ghost"));
-        assert!(read_export(&empty).is_empty());
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 0 to "));
-    }
 
-    #[test]
-    fn export_failure_becomes_a_notice() {
-        let dir = temp_dir("export-fail");
-        let mut app = sample();
-        // a directory cannot be written as a file
-        app.export_to(&dir, None);
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Export failed: "), "{:?}", app.notice);
-    }
 
-    #[test]
-    fn import_adds_new_entries_and_skips_duplicates() {
-        let dir = temp_dir("import");
-        let store = dir.join("c.json");
-        let mut app = App::for_test(cfg(vec![ent("a", "cmd a", "web")]).with_store(store.clone()));
-        let file = dir.join("in.json");
-        std::fs::write(
-            &file,
-            r#"{"version":1,"entries":[
-                {"name":"a","command":"cmd a","group":"web"},
-                {"name":"n1","command":"cmd n1","group":" grp "},
-                {"name":"n2","command":"cmd n2"},
-                {"name":"n2","command":"cmd n2"}
-            ]}"#,
-        )
-        .unwrap();
-        app.import_from(&file);
-        assert_eq!(names(&app), vec!["a", "n1", "n2"]);
-        assert_eq!(app.procs.len(), 3);
-        assert_eq!(app.config.entries[1].group, "grp");
-        let ids: Vec<u64> = app.config.entries.iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec![1, 2, 3], "imported entries get fresh ids");
-        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 2, skipped 2 duplicates");
-        assert_eq!(Config::load_from([store]).entries.len(), 3, "import is saved");
-
-        // importing the same file again skips everything; singular wording for exactly one
-        app.import_from(&file);
-        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 0, skipped 4 duplicates");
-        let one = dir.join("one.json");
-        std::fs::write(&one, r#"[{"name":"a","command":"cmd a","group":"web"}]"#).unwrap();
-        app.import_from(&one);
-        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 0, skipped 1 duplicate");
-        assert_eq!(app.config.entries.len(), 3);
-    }
-
-    #[test]
-    fn import_treats_a_different_cwd_or_group_as_a_new_entry() {
-        let dir = temp_dir("import-dup");
-        let mut app = app_of(vec![Entry { cwd: "/tmp".into(), ..ent("a", "cmd a", "g") }]);
-        let file = dir.join("in.json");
-        std::fs::write(
-            &file,
-            r#"[{"name":"a","command":"cmd a","group":"g","cwd":"/var"},{"name":"a","command":"cmd a","group":"h","cwd":"/tmp"}]"#,
-        )
-        .unwrap();
-        app.import_from(&file);
-        assert_eq!(app.config.entries.len(), 3);
-        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 2, skipped 0 duplicates");
-    }
-
-    #[test]
-    fn import_selects_the_first_row_only_when_nothing_was_selected() {
-        let dir = temp_dir("import-sel");
-        let file = dir.join("in.json");
-        std::fs::write(&file, r#"[{"command":"ssh host"}]"#).unwrap();
-
-        let mut empty = app_of(vec![]);
-        assert_eq!(empty.selected, None);
-        empty.import_from(&file);
-        assert_eq!(empty.selected, Some(0));
-        assert_eq!(names(&empty), vec!["ssh"]);
-
-        let mut picked = app_of(vec![ent("a", "x", ""), ent("b", "y", "")]);
-        picked.selected = Some(1);
-        picked.import_from(&file);
-        assert_eq!(picked.selected, Some(1), "an existing selection is kept");
-
-        // importing nothing into an empty list leaves nothing selected
-        let none = dir.join("none.json");
-        std::fs::write(&none, "[]").unwrap();
-        let mut still_empty = app_of(vec![]);
-        still_empty.import_from(&none);
-        assert_eq!(still_empty.selected, None);
-        assert_eq!(still_empty.notice.as_ref().unwrap().0, "Imported 0, skipped 0 duplicates");
-    }
-
-    #[test]
-    fn import_failures_become_notices_and_change_nothing() {
-        let dir = temp_dir("import-fail");
-        let mut app = app_of(vec![ent("a", "x", "")]);
-
-        let bad = dir.join("bad.json");
-        std::fs::write(&bad, "this is not json").unwrap();
-        app.import_from(&bad);
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Import failed: not valid JSON"), "{:?}", app.notice);
-
-        let wrong_shape = dir.join("shape.json");
-        std::fs::write(&wrong_shape, r#"{"nope":1}"#).unwrap();
-        app.import_from(&wrong_shape);
-        assert_eq!(app.notice.as_ref().unwrap().0, "Import failed: expected an \"entries\" list");
-
-        // unreadable: the path does not exist
-        app.import_from(&dir.join("missing.json"));
-        assert!(app.notice.as_ref().unwrap().0.starts_with("Import failed: "));
-        assert_eq!(app.config.entries.len(), 1);
-        assert_eq!(app.procs.len(), 1);
-    }
 
     // ---------- dispatch ----------
 
@@ -1848,61 +1224,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_command_and_help_actions_open_their_windows() {
-        let _g = lock();
-        let mut h = H::of(vec![]);
-        h.run(vec![], |a, c| a.dispatch(c, Action::NewCommand));
-        let ed = h.app.editing.as_ref().expect("editor opened");
-        assert!(ed.is_new);
-        assert!(ed.entry.command.is_empty() && ed.entry.name.is_empty());
-        assert!(!h.app.show_cli && !h.app.show_about);
-        h.run(vec![], |a, c| a.dispatch(c, Action::CliHelp));
-        assert!(h.app.show_cli && !h.app.show_about);
-        h.run(vec![], |a, c| a.dispatch(c, Action::About));
-        assert!(h.app.show_about);
-    }
 
-    #[test]
-    fn start_restart_and_stop_all_actions() {
-        let _g = lock();
-        let mut h = H::of(vec![ent("a", "sleep 30", ""), ent("b", "sleep 30", "g")]);
-        // restarting a stopped command starts it
-        h.run(vec![], |a, c| a.dispatch(c, Action::RestartAll));
-        assert!(h.app.procs.iter().all(|p| running(&p.status())));
 
-        let before: Vec<u32> = h.app.procs.iter().map(pid_of).collect();
-        h.run(vec![], |a, c| a.dispatch(c, Action::RestartAll));
-        for (p, old) in h.app.procs.iter().zip(&before) {
-            wait_for(p, |s| matches!(s, Status::Running { pid, .. } if pid != old));
-        }
-
-        h.run(vec![], |a, c| a.dispatch(c, Action::StopAll));
-        for p in &h.app.procs {
-            wait_for(p, |s| *s == Status::Stopped);
-        }
-        h.run(vec![], |a, c| a.dispatch(c, Action::StartAll));
-        assert!(h.app.procs.iter().all(|p| running(&p.status())));
-        // starting what already runs is a no-op
-        let pids: Vec<u32> = h.app.procs.iter().map(pid_of).collect();
-        h.run(vec![], |a, c| a.dispatch(c, Action::StartAll));
-        assert_eq!(h.app.procs.iter().map(pid_of).collect::<Vec<_>>(), pids);
-    }
-
-    #[test]
-    fn skill_actions_report_what_happened() {
-        let _g = lock();
-        let mut h = H::of(vec![]);
-        let say = |h: &mut H, a: Action| {
-            h.run(vec![], |app, c| app.dispatch(c, a));
-            h.app.notice.as_ref().unwrap().0.clone()
-        };
-        let _ = say(&mut h, Action::RemoveSkill); // start from a known state
-        assert_eq!(say(&mut h, Action::RemoveSkill), "No panidock skill to remove");
-        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill installed");
-        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill is already up to date");
-        assert_eq!(say(&mut h, Action::RemoveSkill), "Claude Code skill removed");
-    }
 
     #[test]
     fn quit_without_running_commands_closes_immediately() {
@@ -3008,7 +2331,7 @@ mod tests {
 
     #[test]
     fn export_file_name_sanitises_hostile_group_names() {
-        let f = |g: &str| App::export_file_name(Some(g));
+        let f = |g: &str| Core::export_file_name(Some(g));
         assert_eq!(f("a/b"), "panidock-a-b.json");
         assert_eq!(f("..\\x"), "panidock----x.json");
         assert_eq!(f("x\ny"), "panidock-x-y.json");
@@ -3018,14 +2341,14 @@ mod tests {
         assert_eq!(f("a:b*c?d\"e<f>g|h"), "panidock-a-b-c-d-e-f-g-h.json");
         assert_eq!(f("tab\there\0nul"), "panidock-tab-here-nul.json");
         // unchanged cases
-        assert_eq!(App::export_file_name(None), "panidock-commands.json");
-        assert_eq!(App::export_file_name(Some("")), "panidock-commands.json");
+        assert_eq!(Core::export_file_name(None), "panidock-commands.json");
+        assert_eq!(Core::export_file_name(Some("")), "panidock-commands.json");
     }
 
     #[test]
     fn export_file_name_is_always_a_single_path_component() {
         for g in ["../../etc/passwd", "/abs/path", "C:\\Windows\\x", "a/../b", "..", ".", "~/x", "x\r\ny", "\u{202e}rtl"] {
-            let n = App::export_file_name(Some(g));
+            let n = Core::export_file_name(Some(g));
             assert!(n.starts_with("panidock-") && n.ends_with(".json"), "{g:?} -> {n:?}");
             assert!(!n.contains('/') && !n.contains('\\'), "{g:?} -> {n:?}");
             assert!(!n.chars().any(char::is_control), "{g:?} -> {n:?}");

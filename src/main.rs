@@ -4,6 +4,7 @@ compile_error!("Panidock supports macOS and Linux only");
 mod agent;
 mod ansi;
 mod app;
+mod core;
 mod ctl;
 mod guard;
 mod login;
@@ -36,9 +37,15 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("Panidock", options, Box::new(|cc| {
             #[cfg(target_os = "macos")]
-            macquit::install(&cc.egui_ctx);
+            {
+                let ctx = cc.egui_ctx.clone();
+                macquit::install(move || ctx.request_repaint());
+            }
             #[cfg(target_os = "macos")]
-            macmenu::install(&cc.egui_ctx);
+            {
+                let ctx = cc.egui_ctx.clone();
+                macmenu::install(move || ctx.request_repaint());
+            }
             Ok(Box::new(app::App::new(&cc.egui_ctx)))
         }))
 }

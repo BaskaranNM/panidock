@@ -4,7 +4,6 @@
 //! window-level confirmation is bypassed. We add `applicationShouldTerminate:` to the app
 //! delegate; returning "cancel" aborts the termination and lets the UI show its own dialog.
 
-use eframe::egui;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, msg_send, sel};
 use std::ffi::c_char;
@@ -13,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set when a quit was blocked and the UI should confirm it.
 pub static REQUESTED: AtomicBool = AtomicBool::new(false);
-static CTX: OnceLock<egui::Context> = OnceLock::new();
+type Wake = Box<dyn Fn() + Send + Sync>;
+static WAKE: OnceLock<Wake> = OnceLock::new();
 
 const TERMINATE_NOW: usize = 1;
 const TERMINATE_CANCEL: usize = 0;
@@ -23,14 +23,15 @@ extern "C" fn should_terminate(_this: *mut AnyObject, _cmd: Sel, _sender: *mut A
         return TERMINATE_NOW;
     }
     REQUESTED.store(true, Ordering::SeqCst);
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint();
+    if let Some(wake) = WAKE.get() {
+        wake();
     }
     TERMINATE_CANCEL
 }
 
-pub fn install(ctx: &egui::Context) {
-    let _ = CTX.set(ctx.clone());
+/// `wake` is called when a quit was blocked so the front-end redraws and shows its dialog.
+pub fn install(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let delegate: *mut AnyObject = msg_send![app, delegate];
@@ -105,8 +106,8 @@ mod tests {
         p.start(&Entry { name: "t".into(), command: "sleep 20".into(), ..Default::default() });
         assert!(wait(Duration::from_secs(10), || crate::runner::has_live()), "child never registered");
 
-        // Repaint requests go to a throwaway context rather than a window.
-        let _ = CTX.set(egui::Context::default());
+        // The wake-up goes to a no-op rather than a window.
+        let _ = WAKE.set(Box::new(|| {}));
         REQUESTED.store(false, Ordering::SeqCst);
         let r = call();
         let requested = REQUESTED.swap(false, Ordering::SeqCst);

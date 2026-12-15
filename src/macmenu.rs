@@ -2,7 +2,6 @@
 //! and a Window menu. Items only push actions; see `menu`.
 
 use crate::menu::{Action, Item, MENUS, push};
-use eframe::egui;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use std::cell::RefCell;
@@ -24,7 +23,8 @@ fn accelerator(a: Action) -> Option<Accelerator> {
     }
 }
 
-pub fn install(ctx: &egui::Context) {
+/// `wake` is called after a menu click so the front-end redraws and drains the queue.
+pub fn install(wake: impl Fn() + Send + Sync + 'static) {
     let menu = Menu::new();
     let quit = MenuItem::with_id(Action::Quit.id(), "Quit Panidock", true, accelerator(Action::Quit));
     let about = PredefinedMenuItem::about(
@@ -106,11 +106,10 @@ pub fn install(ctx: &egui::Context) {
     // The menu must outlive the app; AppKit keeps pointing at it.
     std::mem::forget(menu);
 
-    let repaint = ctx.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if let Some(a) = Action::from_id(&e.id.0) {
             push(a);
-            repaint.request_repaint();
+            wake();
         }
     }));
 }

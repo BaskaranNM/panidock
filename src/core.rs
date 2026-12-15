@@ -1,0 +1,1090 @@
+//! UI-independent application state and behaviour. A front-end owns a `Core`, forwards user
+//! intent to it, draws what it holds and carries out the `Effect`s it returns.
+
+use crate::agent;
+use crate::ctl;
+use crate::menu::Action;
+use crate::model::{Config, Entry};
+use crate::runner::{Proc, Status};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a notice stays visible.
+const NOTICE_SECS: u64 = 8;
+
+/// Something only a front-end can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Close the window; the app is quitting.
+    Close,
+    /// Bring the window to the front.
+    Focus,
+    /// Apply the theme preference (0 system, 1 light, 2 dark).
+    ApplyTheme(u8),
+}
+
+/// The command editor's draft.
+pub struct Editing {
+    pub entry: Entry,
+    pub is_new: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupAct {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Coarse state of a command, for choosing a color.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StatusKind {
+    Idle,
+    Good,
+    Busy,
+    Bad,
+}
+
+/// The badge text for a status and what kind of status it is.
+pub fn status_label(status: &Status) -> (StatusKind, String) {
+    match status {
+        Status::Stopped => (StatusKind::Idle, "Stopped".into()),
+        Status::Running { pid, since } => {
+            (StatusKind::Good, format!("Running · pid {pid} · {}", fmt_duration(since.elapsed())))
+        }
+        Status::Stopping => (StatusKind::Busy, "Stopping".into()),
+        Status::Restarting => (StatusKind::Busy, "Restarting".into()),
+        Status::Exited(Some(0)) => (StatusKind::Idle, "Exited · code 0".into()),
+        Status::Exited(Some(c)) => (StatusKind::Bad, format!("Exited · code {c}")),
+        Status::Exited(None) => (StatusKind::Bad, "Exited · signal".into()),
+        Status::Failed(e) => {
+            let short: String = e.chars().take(48).collect();
+            (StatusKind::Bad, format!("Failed · {short}"))
+        }
+    }
+}
+
+pub fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+pub struct Core {
+    pub config: Config,
+    pub procs: Vec<Proc>,
+    pub selected: Option<usize>,
+    pub editing: Option<Editing>,
+    pub confirm_delete: Option<usize>,
+    pub collapsed: HashSet<String>,
+    pub renaming: Option<(String, String)>,
+    pub notice: Option<(String, Instant)>,
+    pub shared: Arc<ctl::Shared>,
+    pub confirm_quit: bool,
+    pub show_about: bool,
+    pub show_cli: bool,
+    /// Set once the user confirmed, so the follow-up close request goes through.
+    pub quit_ok: bool,
+    /// Whether the OS login entry exists (cached; checked at start and on every toggle).
+    pub login_enabled: bool,
+}
+
+impl Core {
+    /// Load the saved commands, start the auto-start ones and open the control channel.
+    /// `wake` is called whenever another thread changed something worth redrawing.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let mut config = Config::load();
+        let procs: Vec<Proc> = config.entries.iter().map(|_| Proc::new()).collect();
+        for (e, p) in config.entries.iter().zip(&procs) {
+            if e.autostart {
+                p.start(e);
+            }
+        }
+        let shared = Arc::new(ctl::Shared::default());
+        if let Err(e) = ctl::serve(shared.clone(), ctl::info_path(), wake) {
+            eprintln!("panidock: control channel unavailable: {e}");
+        }
+        // A config that had to be set aside matters more than the skill notice.
+        let notice = config
+            .take_warning()
+            .or_else(|| agent::auto_install().map(|_| "Installed the Claude Code skill for panidock".to_string()))
+            .map(|m| (m, Instant::now()));
+        let mut core = Core::with_config(config, procs, shared);
+        core.notice = notice;
+        core.login_enabled = crate::login::is_enabled();
+        core
+    }
+
+    /// A `Core` with the same state as `new` but no disk, network or control-channel access.
+    #[cfg(test)]
+    pub(crate) fn for_test(config: Config) -> Self {
+        let procs: Vec<Proc> = config.entries.iter().map(|_| Proc::new()).collect();
+        Core::with_config(config, procs, Arc::new(ctl::Shared::default()))
+    }
+
+    fn with_config(config: Config, procs: Vec<Proc>, shared: Arc<ctl::Shared>) -> Self {
+        let selected = if config.entries.is_empty() { None } else { Some(0) };
+        Core {
+            login_enabled: false,
+            notice: None,
+            shared,
+            confirm_quit: false,
+            show_about: false,
+            show_cli: false,
+            quit_ok: false,
+            config,
+            procs,
+            selected,
+            editing: None,
+            confirm_delete: None,
+            collapsed: HashSet::new(),
+            renaming: None,
+        }
+    }
+
+    pub fn commit_edit(&mut self) {
+        let Some(Editing { mut entry, is_new }) = self.editing.take() else { return };
+        entry.name = crate::model::clean_label(&entry.name);
+        entry.group = crate::model::clean_label(&entry.group);
+        // An entry moved into a collapsed group would otherwise vanish from the list.
+        self.collapsed.remove(&entry.group);
+        if entry.name.is_empty() {
+            entry.name = entry.command.split_whitespace().next().unwrap_or("command").to_string();
+        }
+        if is_new {
+            entry.id = self.config.new_id();
+            self.config.entries.push(entry);
+            self.procs.push(Proc::new());
+            self.selected = Some(self.config.entries.len() - 1);
+        } else if let Some(slot) = self.config.entries.iter_mut().find(|e| e.id == entry.id) {
+            *slot = entry;
+        }
+        self.config.save();
+        self.publish_entries();
+    }
+
+    /// Mirror entries to the control channel and surface what agents did.
+    pub fn sync_control(&mut self) {
+        self.publish_entries();
+        let notices: Vec<String> = std::mem::take(&mut *self.shared.notices.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(last) = notices.into_iter().last() {
+            self.say(last);
+        }
+    }
+
+    /// Make the control channel see the current entries right away; a CLI `start` between an
+    /// edit and the next frame must not run the old command or a deleted entry.
+    pub fn publish_entries(&self) {
+        *self.shared.entries.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.config.entries.iter().cloned().zip(self.procs.iter().cloned()).collect();
+    }
+
+    pub fn say(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), Instant::now()));
+    }
+
+    /// Drop the notice once it has been visible long enough.
+    pub fn expire_notice(&mut self) {
+        if self.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(NOTICE_SECS)) {
+            self.notice = None;
+        }
+    }
+
+    pub fn notice_text(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    pub fn group_indices(&self, group: &str) -> Vec<usize> {
+        (0..self.config.entries.len()).filter(|&i| self.config.entries[i].group.trim() == group).collect()
+    }
+
+    pub fn group_apply(&mut self, group: &str, act: GroupAct) {
+        for i in self.group_indices(group) {
+            let e = &self.config.entries[i];
+            match act {
+                GroupAct::Start => self.procs[i].start(e),
+                GroupAct::Stop => self.procs[i].stop(),
+                GroupAct::Restart => self.procs[i].restart(e),
+            }
+        }
+    }
+
+    pub fn all_apply(&mut self, act: GroupAct) {
+        for (e, pr) in self.config.entries.iter().zip(&self.procs) {
+            match act {
+                GroupAct::Start => pr.start(e),
+                GroupAct::Stop => pr.stop(),
+                GroupAct::Restart => pr.restart(e),
+            }
+        }
+    }
+
+    pub fn rename_group(&mut self, old: &str, new: &str) {
+        let new = crate::model::clean_label(new);
+        for e in self.config.entries.iter_mut().filter(|e| e.group.trim() == old) {
+            e.group = new.clone();
+        }
+        if self.collapsed.remove(old) {
+            self.collapsed.insert(new);
+        }
+        self.config.save();
+        self.publish_entries();
+    }
+
+    /// Default file name offered by the export dialog.
+    pub fn export_file_name(group: Option<&str>) -> String {
+        match group {
+            Some(g) if !g.is_empty() => {
+                // A group name is free text; keep the suggested file name portable.
+                let safe: String = g
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '-' })
+                    .collect();
+                format!("panidock-{}.json", safe.trim())
+            }
+            _ => "panidock-commands.json".to_string(),
+        }
+    }
+
+    /// Ask where to save, then export every command, or only one group (`Some("")` is the
+    /// ungrouped bucket).
+    pub fn export(&mut self, group: Option<&str>) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(Self::export_file_name(group))
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        self.export_to(&path, group);
+    }
+
+    pub fn export_to(&mut self, path: &Path, group: Option<&str>) {
+        let entries: Vec<&Entry> = self
+            .config
+            .entries
+            .iter()
+            .filter(|e| group.is_none_or(|g| e.group.trim() == g))
+            .collect();
+        let count = entries.len();
+        let json = crate::model::export_json(entries);
+        match std::fs::write(path, json) {
+            Ok(()) => self.say(format!("Exported {count} to {}", path.display())),
+            Err(e) => self.say(format!("Export failed: {e}")),
+        }
+    }
+
+    /// Ask which file to load, then import it.
+    pub fn import(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() else { return };
+        self.import_from(&path);
+    }
+
+    pub fn import_from(&mut self, path: &Path) {
+        let parsed = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| crate::model::import_json_counted(&t));
+        let (incoming, cleared) = match parsed {
+            Ok(v) => v,
+            Err(e) => return self.say(format!("Import failed: {e}")),
+        };
+        let (mut added, mut skipped) = (0, 0);
+        for mut e in incoming {
+            let dup = self.config.entries.iter().any(|x| {
+                x.name == e.name && x.command == e.command && x.cwd == e.cwd && x.group.trim() == e.group
+            });
+            if dup {
+                skipped += 1;
+                continue;
+            }
+            e.id = self.config.new_id();
+            self.config.entries.push(e);
+            self.procs.push(Proc::new());
+            added += 1;
+        }
+        if self.selected.is_none() && !self.config.entries.is_empty() {
+            self.selected = Some(0);
+        }
+        self.config.save();
+        self.publish_entries();
+        let mut msg = format!("Imported {added}, skipped {skipped} duplicate{}", if skipped == 1 { "" } else { "s" });
+        if cleared > 0 {
+            // Imported commands never start by themselves; say so, so it is not a surprise.
+            msg.push_str(&format!("; start-on-open and auto-restart are off for {cleared}"));
+        }
+        self.say(msg);
+    }
+
+    pub fn delete(&mut self, idx: usize) {
+        self.procs[idx].stop();
+        self.config.entries.remove(idx);
+        self.procs.remove(idx);
+        self.selected = match self.selected {
+            _ if self.config.entries.is_empty() => None,
+            Some(s) if s >= idx => Some(s.saturating_sub(1).min(self.config.entries.len() - 1)),
+            other => other,
+        };
+        self.config.save();
+        self.publish_entries();
+    }
+
+    /// Carry out a menu or shortcut action; the returned effects are for the front-end.
+    pub fn dispatch(&mut self, action: Action) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match action {
+            // One editor at a time: a second "new" must not throw away what is being typed.
+            Action::NewCommand if self.editing.is_none() => {
+                self.editing = Some(Editing { entry: Entry::default(), is_new: true })
+            }
+            Action::NewCommand => {}
+            Action::ToggleLogin => {
+                let (enabled, msg) = crate::login::toggle();
+                self.login_enabled = enabled;
+                self.say(msg);
+            }
+            Action::Import => self.import(),
+            Action::ExportAll => self.export(None),
+            Action::StartAll => self.all_apply(GroupAct::Start),
+            Action::StopAll => self.all_apply(GroupAct::Stop),
+            Action::RestartAll => self.all_apply(GroupAct::Restart),
+            Action::ThemeSystem | Action::ThemeLight | Action::ThemeDark => {
+                self.config.theme = action.theme().unwrap_or(0);
+                effects.push(Effect::ApplyTheme(self.config.theme));
+                self.config.save();
+            }
+            Action::InstallSkill | Action::RemoveSkill => {
+                let msg = match agent::claude_dir() {
+                    Some(dir) => agent::setup_message(&dir, action == Action::RemoveSkill),
+                    None => "Cannot find your home folder".to_string(),
+                };
+                self.say(msg);
+            }
+            Action::CliHelp => self.show_cli = true,
+            Action::About => self.show_about = true,
+            Action::Quit => effects.push(self.request_quit()),
+        }
+        effects
+    }
+
+    /// Whether any command that is still in the list is running or on its way down.
+    pub fn any_active(&self) -> bool {
+        self.procs.iter().any(Proc::is_active)
+    }
+
+    /// Quit now, or ask first when commands are still running.
+    pub fn request_quit(&mut self) -> Effect {
+        if !self.quit_ok && self.any_active() {
+            self.confirm_quit = true;
+            Effect::Focus
+        } else {
+            self.quit_ok = true;
+            Effect::Close
+        }
+    }
+
+    /// The window was asked to close. Returns true when the close must be cancelled because the
+    /// user has to confirm first.
+    pub fn close_requested(&mut self) -> bool {
+        if !self.quit_ok && self.any_active() {
+            self.confirm_quit = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A native quit (macOS menu, Cmd+Q, Dock) was blocked and needs confirming.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn quit_blocked(&mut self) -> Effect {
+        self.confirm_quit = true;
+        Effect::Focus
+    }
+
+    /// While the quit confirmation is open: the names of the commands that would be stopped, or
+    /// `Err(Close)` when nothing is left to ask about (only commands already gone from the list,
+    /// still dying, held the quit back).
+    pub fn quit_check(&mut self) -> Result<Vec<String>, Effect> {
+        let names: Vec<String> = self
+            .config
+            .entries
+            .iter()
+            .zip(&self.procs)
+            .filter(|(_, pr)| pr.is_active())
+            .map(|(e, _)| e.name.clone())
+            .collect();
+        if names.is_empty() {
+            self.confirm_quit = false;
+            self.quit_ok = true;
+            return Err(Effect::Close);
+        }
+        Ok(names)
+    }
+
+    /// The user confirmed quitting.
+    pub fn confirm_quit_now(&mut self) -> Effect {
+        self.quit_ok = true;
+        Effect::Close
+    }
+
+    pub fn cancel_quit(&mut self) {
+        self.confirm_quit = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{self, Proc, Status};
+    use crate::testutil::{lock, temp_dir};
+    use std::time::{Duration, Instant};
+
+    fn ent(name: &str, command: &str, group: &str) -> Entry {
+        Entry { name: name.into(), command: command.into(), group: group.into(), ..Default::default() }
+    }
+
+    fn cfg(mut entries: Vec<Entry>) -> Config {
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.id = i as u64 + 1;
+        }
+        let mut c = Config::default();
+        c.next_id = entries.len() as u64;
+        c.entries = entries;
+        c
+    }
+
+    fn app_of(entries: Vec<Entry>) -> Core {
+        Core::for_test(cfg(entries))
+    }
+
+    fn names(app: &Core) -> Vec<&str> {
+        app.config.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    fn wait_for(p: &Proc, ok: impl Fn(&Status) -> bool) {
+        for _ in 0..200 {
+            if ok(&p.status()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for status, last: {:?}", p.status());
+    }
+
+    fn running(s: &Status) -> bool {
+        matches!(s, Status::Running { .. })
+    }
+
+    fn pid_of(p: &Proc) -> u32 {
+        match p.status() {
+            Status::Running { pid, .. } => pid,
+            other => panic!("not running: {other:?}"),
+        }
+    }
+
+    /// Owns a core and stops every command it started when dropped.
+    struct H {
+        app: Core,
+    }
+
+    impl Drop for H {
+        fn drop(&mut self) {
+            runner::shutdown(&self.app.procs);
+        }
+    }
+
+    impl H {
+        fn new(app: Core) -> H {
+            H { app }
+        }
+
+        fn of(entries: Vec<Entry>) -> H {
+            H::new(app_of(entries))
+        }
+    }
+
+    // ---------- status helpers ----------
+
+    #[test]
+    fn status_label_classifies_and_words_every_status() {
+        let l = |s: Status| status_label(&s);
+        assert_eq!(l(Status::Stopped), (StatusKind::Idle, "Stopped".to_string()));
+        assert_eq!(l(Status::Stopping), (StatusKind::Busy, "Stopping".to_string()));
+        assert_eq!(l(Status::Restarting), (StatusKind::Busy, "Restarting".to_string()));
+        assert_eq!(l(Status::Exited(Some(0))), (StatusKind::Idle, "Exited · code 0".to_string()));
+        assert_eq!(l(Status::Exited(Some(137))), (StatusKind::Bad, "Exited · code 137".to_string()));
+        assert_eq!(l(Status::Exited(None)), (StatusKind::Bad, "Exited · signal".to_string()));
+        assert_eq!(l(Status::Failed("boom".into())), (StatusKind::Bad, "Failed · boom".to_string()));
+        let since = Instant::now().checked_sub(Duration::from_secs(65)).unwrap();
+        assert_eq!(l(Status::Running { pid: 42, since }), (StatusKind::Good, "Running · pid 42 · 1m 5s".to_string()));
+    }
+
+    #[test]
+    fn failed_label_is_cut_to_48_characters_not_bytes() {
+        let label = |s: String| status_label(&Status::Failed(s)).1;
+        assert_eq!(label("x".repeat(60)), format!("Failed · {}", "x".repeat(48)));
+        assert_eq!(label("é".repeat(60)).chars().count(), "Failed · ".chars().count() + 48);
+        assert_eq!(label("y".repeat(48)), format!("Failed · {}", "y".repeat(48)));
+    }
+
+    // ---------- state methods ----------
+
+    #[test]
+    fn fmt_duration_boundaries() {
+        let f = |s| fmt_duration(Duration::from_secs(s));
+        assert_eq!(f(0), "0s");
+        assert_eq!(f(59), "59s");
+        assert_eq!(f(60), "1m 0s");
+        assert_eq!(f(125), "2m 5s");
+        assert_eq!(f(3599), "59m 59s");
+        assert_eq!(f(3600), "1h 0m");
+        assert_eq!(f(3661), "1h 1m");
+        assert_eq!(f(90_000), "25h 0m");
+        // sub-second precision is dropped
+        assert_eq!(fmt_duration(Duration::from_millis(59_999)), "59s");
+    }
+
+    #[test]
+    fn sync_control_publishes_entries_and_shows_the_latest_notice() {
+        let mut app = app_of(vec![ent("a", "x", ""), ent("b", "y", "g")]);
+        app.shared.notices.lock().unwrap().extend(["first".to_string(), "second".to_string()]);
+        app.sync_control();
+        {
+            let shared = app.shared.entries.lock().unwrap();
+            assert_eq!(shared.len(), 2);
+            assert_eq!(shared[1].0.name, "b");
+        }
+        assert_eq!(app.notice.as_ref().map(|n| n.0.as_str()), Some("second"));
+        assert!(app.shared.notices.lock().unwrap().is_empty(), "notices are drained");
+
+        // nothing new: the visible notice is left alone and the entry mirror follows edits
+        app.config.entries.pop();
+        app.procs.pop();
+        app.sync_control();
+        assert_eq!(app.shared.entries.lock().unwrap().len(), 1);
+        assert_eq!(app.notice.as_ref().map(|n| n.0.as_str()), Some("second"));
+    }
+
+    #[test]
+    fn group_indices_match_trimmed_group_names() {
+        let app = app_of(vec![ent("a", "x", "web"), ent("b", "x", "  web "), ent("c", "x", "db"), ent("d", "x", "")]);
+        assert_eq!(app.group_indices("web"), vec![0, 1]);
+        assert_eq!(app.group_indices("db"), vec![2]);
+        assert_eq!(app.group_indices(""), vec![3]);
+        assert!(app.group_indices("nope").is_empty());
+    }
+
+    #[test]
+    fn group_apply_starts_restarts_and_stops_only_that_group() {
+        let mut h = H::of(vec![
+            ent("a", "sleep 30", "web"),
+            ent("b", "sleep 30", " web "),
+            ent("c", "sleep 30", "db"),
+            ent("d", "sleep 30", ""),
+        ]);
+        h.app.group_apply("web", GroupAct::Start);
+        assert!(running(&h.app.procs[0].status()) && running(&h.app.procs[1].status()));
+        assert_eq!(h.app.procs[2].status(), Status::Stopped);
+        assert_eq!(h.app.procs[3].status(), Status::Stopped);
+
+        let (p0, p1) = (pid_of(&h.app.procs[0]), pid_of(&h.app.procs[1]));
+        h.app.group_apply("web", GroupAct::Restart);
+        wait_for(&h.app.procs[0], |s| matches!(s, Status::Running { pid, .. } if *pid != p0));
+        wait_for(&h.app.procs[1], |s| matches!(s, Status::Running { pid, .. } if *pid != p1));
+        assert_eq!(h.app.procs[2].status(), Status::Stopped);
+
+        h.app.group_apply("web", GroupAct::Stop);
+        wait_for(&h.app.procs[0], |s| *s == Status::Stopped);
+        wait_for(&h.app.procs[1], |s| *s == Status::Stopped);
+
+        // the ungrouped bucket is addressed with ""
+        h.app.group_apply("", GroupAct::Start);
+        assert!(running(&h.app.procs[3].status()));
+        assert_eq!(h.app.procs[0].status(), Status::Stopped);
+    }
+
+    #[test]
+    fn rename_group_renames_entries_and_moves_collapsed_state() {
+        let dir = temp_dir("rename");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(cfg(vec![ent("a", "x", "old"), ent("b", "x", " old "), ent("c", "x", "other"), ent("d", "x", "")]).with_store(store.clone()));
+        app.collapsed.insert("old".into());
+        app.collapsed.insert("other".into());
+
+        app.rename_group("old", "  fresh ");
+        let groups: Vec<&str> = app.config.entries.iter().map(|e| e.group.as_str()).collect();
+        assert_eq!(groups, vec!["fresh", "fresh", "other", ""]);
+        assert!(app.collapsed.contains("fresh") && !app.collapsed.contains("old"));
+        assert!(app.collapsed.contains("other"));
+
+        // persisted
+        let saved = Config::load_from([store.clone()]);
+        assert_eq!(saved.entries[0].group, "fresh");
+
+        // "other" was collapsed too, so its collapsed state follows it
+        app.rename_group("other", "renamed");
+        assert!(app.collapsed.contains("renamed") && !app.collapsed.contains("other"));
+
+        // a group that was not collapsed does not become collapsed
+        app.rename_group("renamed", "plain");
+        app.collapsed.clear();
+        app.rename_group("plain", "calm");
+        assert!(app.collapsed.is_empty());
+        app.collapsed.insert("fresh".into());
+
+        // renaming to blank moves the entries to the ungrouped bucket
+        app.rename_group("fresh", "   ");
+        assert_eq!(app.config.group_names(), vec!["calm".to_string(), String::new()]);
+        assert!(app.collapsed.contains("") && !app.collapsed.contains("fresh"), "collapsed state follows the rename");
+    }
+
+    #[test]
+    fn commit_edit_adds_a_new_entry_and_selects_it() {
+        let dir = temp_dir("commit-new");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(cfg(vec![ent("a", "x", "")]).with_store(store.clone()));
+        app.editing = Some(Editing {
+            entry: Entry { name: "  tunnel  ".into(), command: "ssh -N host".into(), group: "  db ".into(), ..Default::default() },
+            is_new: true,
+        });
+        app.commit_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.config.entries.len(), 2);
+        assert_eq!(app.procs.len(), 2, "a Proc is created alongside the entry");
+        let e = &app.config.entries[1];
+        assert_eq!((e.name.as_str(), e.group.as_str(), e.id), ("tunnel", "db", 2));
+        assert_eq!(app.selected, Some(1));
+        // saved to disk
+        let saved = Config::load_from([store]);
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.next_id, 2);
+    }
+
+    #[test]
+    fn commit_edit_derives_a_blank_name_from_the_command() {
+        let mut app = app_of(vec![]);
+        app.editing = Some(Editing { entry: ent("   ", "  npm run dev --port 3000", ""), is_new: true });
+        app.commit_edit();
+        assert_eq!(names(&app), vec!["npm"]);
+        assert_eq!(app.selected, Some(0));
+
+        // a command with nothing to take a word from falls back to a literal
+        app.editing = Some(Editing { entry: ent("", "   ", ""), is_new: true });
+        app.commit_edit();
+        assert_eq!(names(&app), vec!["npm", "command"]);
+    }
+
+    #[test]
+    fn commit_edit_replaces_an_existing_entry_by_id() {
+        let mut app = app_of(vec![ent("a", "one", ""), ent("b", "two", ""), ent("c", "three", "")]);
+        app.selected = Some(2);
+        let mut changed = app.config.entries[1].clone();
+        changed.name = " renamed ".into();
+        changed.command = "two --flag".into();
+        changed.group = " g ".into();
+        app.editing = Some(Editing { entry: changed, is_new: false });
+        app.commit_edit();
+        assert_eq!(app.config.entries.len(), 3);
+        assert_eq!(app.procs.len(), 3);
+        let e = &app.config.entries[1];
+        assert_eq!((e.name.as_str(), e.command.as_str(), e.group.as_str(), e.id), ("renamed", "two --flag", "g", 2));
+        assert_eq!(app.selected, Some(2), "editing does not move the selection");
+        assert_eq!(app.config.next_id, 3, "no id is consumed by an edit");
+    }
+
+    #[test]
+    fn commit_edit_ignores_a_stale_edit_and_a_missing_editor() {
+        let mut app = app_of(vec![ent("a", "one", "")]);
+        app.commit_edit(); // nothing being edited
+        assert_eq!(app.config.entries.len(), 1);
+        // the entry vanished while the dialog was open (id no longer present)
+        app.editing = Some(Editing { entry: Entry { id: 99, ..ent("ghost", "boo", "") }, is_new: false });
+        app.commit_edit();
+        assert_eq!(names(&app), vec!["a"]);
+        assert!(app.editing.is_none());
+    }
+
+    #[test]
+    fn delete_adjusts_the_selection() {
+        // (entries, selected before, index deleted, selected after)
+        let cases: [(usize, Option<usize>, usize, Option<usize>); 9] = [
+            (4, Some(2), 2, Some(1)), // selected middle entry deleted -> the one above
+            (4, Some(0), 0, Some(0)), // selected first deleted -> the new first
+            (4, Some(3), 3, Some(2)), // selected last deleted -> the new last
+            (4, Some(3), 1, Some(2)), // an earlier row deleted -> still the same entry
+            (4, Some(1), 3, Some(1)), // a later row deleted -> unchanged
+            (4, Some(0), 2, Some(0)),
+            (4, None, 1, None),       // nothing selected stays so
+            (1, Some(0), 0, None),    // the only entry
+            (1, None, 0, None),
+        ];
+        for (n, before, del, after) in cases {
+            let entries: Vec<Entry> = (0..n).map(|i| ent(&format!("e{i}"), "x", "")).collect();
+            let mut app = app_of(entries);
+            app.selected = before;
+            let removed = format!("e{del}");
+            app.delete(del);
+            assert_eq!(app.selected, after, "n={n} selected={before:?} delete={del}");
+            assert_eq!(app.config.entries.len(), n - 1);
+            assert_eq!(app.procs.len(), n - 1);
+            assert!(!names(&app).contains(&removed.as_str()));
+            if let Some(s) = app.selected {
+                assert!(s < app.config.entries.len(), "selection must stay in range");
+            }
+        }
+    }
+
+    #[test]
+    fn delete_stops_the_command_and_persists() {
+        let dir = temp_dir("delete");
+        let store = dir.join("c.json");
+        let mut h = H::new(Core::for_test(cfg(vec![ent("a", "sleep 30", ""), ent("b", "x", "")]).with_store(store.clone())));
+        h.app.procs[0].start(&h.app.config.entries[0]);
+        let doomed = h.app.procs[0].clone();
+        assert!(running(&doomed.status()));
+        h.app.delete(0);
+        wait_for(&doomed, |s| *s == Status::Stopped);
+        assert_eq!(Config::load_from([store]).entries.len(), 1);
+        assert_eq!(names(&h.app), vec!["b"]);
+    }
+
+    #[test]
+    fn export_file_name_depends_on_the_group() {
+        assert_eq!(Core::export_file_name(None), "panidock-commands.json");
+        assert_eq!(Core::export_file_name(Some("")), "panidock-commands.json");
+        assert_eq!(Core::export_file_name(Some("db")), "panidock-db.json");
+    }
+
+    fn sample() -> Core {
+        app_of(vec![ent("a", "cmd a", "web"), ent("b", "cmd b", " web "), ent("c", "cmd c", "db"), ent("d", "cmd d", "")])
+    }
+
+    fn read_export(path: &Path) -> Vec<Entry> {
+        crate::model::import_json(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn export_all_writes_every_entry_without_ids() {
+        let dir = temp_dir("export-all");
+        let path = dir.join("all.json");
+        let mut app = sample();
+        app.export_to(&path, None);
+        let got = read_export(&path);
+        assert_eq!(got.len(), 4);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"id\""));
+        assert_eq!(app.notice.as_ref().unwrap().0, format!("Exported 4 to {}", path.display()));
+    }
+
+    #[test]
+    fn export_one_group_and_the_ungrouped_bucket() {
+        let dir = temp_dir("export-group");
+        let mut app = sample();
+
+        let web = dir.join("web.json");
+        app.export_to(&web, Some("web"));
+        let got = read_export(&web);
+        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 2 to "));
+
+        let none = dir.join("none.json");
+        app.export_to(&none, Some(""));
+        let got = read_export(&none);
+        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["d"]);
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 1 to "));
+
+        // a group nobody is in exports an empty list rather than failing
+        let empty = dir.join("empty.json");
+        app.export_to(&empty, Some("ghost"));
+        assert!(read_export(&empty).is_empty());
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Exported 0 to "));
+    }
+
+    #[test]
+    fn export_failure_becomes_a_notice() {
+        let dir = temp_dir("export-fail");
+        let mut app = sample();
+        // a directory cannot be written as a file
+        app.export_to(&dir, None);
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Export failed: "), "{:?}", app.notice);
+    }
+
+    #[test]
+    fn import_adds_new_entries_and_skips_duplicates() {
+        let dir = temp_dir("import");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(cfg(vec![ent("a", "cmd a", "web")]).with_store(store.clone()));
+        let file = dir.join("in.json");
+        std::fs::write(
+            &file,
+            r#"{"version":1,"entries":[
+                {"name":"a","command":"cmd a","group":"web"},
+                {"name":"n1","command":"cmd n1","group":" grp "},
+                {"name":"n2","command":"cmd n2"},
+                {"name":"n2","command":"cmd n2"}
+            ]}"#,
+        )
+        .unwrap();
+        app.import_from(&file);
+        assert_eq!(names(&app), vec!["a", "n1", "n2"]);
+        assert_eq!(app.procs.len(), 3);
+        assert_eq!(app.config.entries[1].group, "grp");
+        let ids: Vec<u64> = app.config.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "imported entries get fresh ids");
+        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 2, skipped 2 duplicates");
+        assert_eq!(Config::load_from([store]).entries.len(), 3, "import is saved");
+
+        // importing the same file again skips everything; singular wording for exactly one
+        app.import_from(&file);
+        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 0, skipped 4 duplicates");
+        let one = dir.join("one.json");
+        std::fs::write(&one, r#"[{"name":"a","command":"cmd a","group":"web"}]"#).unwrap();
+        app.import_from(&one);
+        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 0, skipped 1 duplicate");
+        assert_eq!(app.config.entries.len(), 3);
+    }
+
+    #[test]
+    fn import_treats_a_different_cwd_or_group_as_a_new_entry() {
+        let dir = temp_dir("import-dup");
+        let mut app = app_of(vec![Entry { cwd: "/tmp".into(), ..ent("a", "cmd a", "g") }]);
+        let file = dir.join("in.json");
+        std::fs::write(
+            &file,
+            r#"[{"name":"a","command":"cmd a","group":"g","cwd":"/var"},{"name":"a","command":"cmd a","group":"h","cwd":"/tmp"}]"#,
+        )
+        .unwrap();
+        app.import_from(&file);
+        assert_eq!(app.config.entries.len(), 3);
+        assert_eq!(app.notice.as_ref().unwrap().0, "Imported 2, skipped 0 duplicates");
+    }
+
+    #[test]
+    fn import_selects_the_first_row_only_when_nothing_was_selected() {
+        let dir = temp_dir("import-sel");
+        let file = dir.join("in.json");
+        std::fs::write(&file, r#"[{"command":"ssh host"}]"#).unwrap();
+
+        let mut empty = app_of(vec![]);
+        assert_eq!(empty.selected, None);
+        empty.import_from(&file);
+        assert_eq!(empty.selected, Some(0));
+        assert_eq!(names(&empty), vec!["ssh"]);
+
+        let mut picked = app_of(vec![ent("a", "x", ""), ent("b", "y", "")]);
+        picked.selected = Some(1);
+        picked.import_from(&file);
+        assert_eq!(picked.selected, Some(1), "an existing selection is kept");
+
+        // importing nothing into an empty list leaves nothing selected
+        let none = dir.join("none.json");
+        std::fs::write(&none, "[]").unwrap();
+        let mut still_empty = app_of(vec![]);
+        still_empty.import_from(&none);
+        assert_eq!(still_empty.selected, None);
+        assert_eq!(still_empty.notice.as_ref().unwrap().0, "Imported 0, skipped 0 duplicates");
+    }
+
+    #[test]
+    fn import_failures_become_notices_and_change_nothing() {
+        let dir = temp_dir("import-fail");
+        let mut app = app_of(vec![ent("a", "x", "")]);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "this is not json").unwrap();
+        app.import_from(&bad);
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Import failed: not valid JSON"), "{:?}", app.notice);
+
+        let wrong_shape = dir.join("shape.json");
+        std::fs::write(&wrong_shape, r#"{"nope":1}"#).unwrap();
+        app.import_from(&wrong_shape);
+        assert_eq!(app.notice.as_ref().unwrap().0, "Import failed: expected an \"entries\" list");
+
+        // unreadable: the path does not exist
+        app.import_from(&dir.join("missing.json"));
+        assert!(app.notice.as_ref().unwrap().0.starts_with("Import failed: "));
+        assert_eq!(app.config.entries.len(), 1);
+        assert_eq!(app.procs.len(), 1);
+    }
+
+    #[test]
+    fn new_command_and_help_actions_open_their_windows() {
+        let _g = lock();
+        let mut h = H::of(vec![]);
+        h.app.dispatch(Action::NewCommand);
+        let ed = h.app.editing.as_ref().expect("editor opened");
+        assert!(ed.is_new);
+        assert!(ed.entry.command.is_empty() && ed.entry.name.is_empty());
+        assert!(!h.app.show_cli && !h.app.show_about);
+        h.app.dispatch(Action::CliHelp);
+        assert!(h.app.show_cli && !h.app.show_about);
+        h.app.dispatch(Action::About);
+        assert!(h.app.show_about);
+    }
+
+    #[test]
+    fn start_restart_and_stop_all_actions() {
+        let _g = lock();
+        let mut h = H::of(vec![ent("a", "sleep 30", ""), ent("b", "sleep 30", "g")]);
+        // restarting a stopped command starts it
+        h.app.dispatch(Action::RestartAll);
+        assert!(h.app.procs.iter().all(|p| running(&p.status())));
+
+        let before: Vec<u32> = h.app.procs.iter().map(pid_of).collect();
+        h.app.dispatch(Action::RestartAll);
+        for (p, old) in h.app.procs.iter().zip(&before) {
+            wait_for(p, |s| matches!(s, Status::Running { pid, .. } if pid != old));
+        }
+
+        h.app.dispatch(Action::StopAll);
+        for p in &h.app.procs {
+            wait_for(p, |s| *s == Status::Stopped);
+        }
+        h.app.dispatch(Action::StartAll);
+        assert!(h.app.procs.iter().all(|p| running(&p.status())));
+        // starting what already runs is a no-op
+        let pids: Vec<u32> = h.app.procs.iter().map(pid_of).collect();
+        h.app.dispatch(Action::StartAll);
+        assert_eq!(h.app.procs.iter().map(pid_of).collect::<Vec<_>>(), pids);
+    }
+
+    #[test]
+    fn skill_actions_report_what_happened() {
+        let _g = lock();
+        let mut h = H::of(vec![]);
+        let say = |h: &mut H, a: Action| {
+            h.app.dispatch(a);
+            h.app.notice.as_ref().unwrap().0.clone()
+        };
+        let _ = say(&mut h, Action::RemoveSkill); // start from a known state
+        assert_eq!(say(&mut h, Action::RemoveSkill), "No panidock skill to remove");
+        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill installed");
+        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill is already up to date");
+        assert_eq!(say(&mut h, Action::RemoveSkill), "Claude Code skill removed");
+    }
+
+    // ---------- notices ----------
+
+    #[test]
+    fn notices_show_then_expire_after_eight_seconds() {
+        let mut c = app_of(vec![]);
+        assert_eq!(c.notice_text(), None);
+        c.say("hello there");
+        c.expire_notice();
+        assert_eq!(c.notice_text(), Some("hello there"));
+
+        c.notice = Some(("still here".into(), Instant::now().checked_sub(Duration::from_secs(7)).unwrap()));
+        c.expire_notice();
+        assert_eq!(c.notice_text(), Some("still here"));
+
+        c.notice = Some(("stale".into(), Instant::now().checked_sub(Duration::from_secs(9)).unwrap()));
+        c.expire_notice();
+        assert_eq!(c.notice_text(), None);
+        assert!(c.notice.is_none());
+    }
+
+    // ---------- dispatch effects ----------
+
+    #[test]
+    fn theme_actions_set_persist_and_ask_the_front_end_to_apply() {
+        let _g = lock();
+        let dir = temp_dir("core-theme");
+        let store = dir.join("c.json");
+        let mut c = Core::for_test(Config::default().with_store(store.clone()));
+        for (action, want) in [(Action::ThemeLight, 1u8), (Action::ThemeDark, 2), (Action::ThemeSystem, 0)] {
+            assert_eq!(c.dispatch(action), vec![Effect::ApplyTheme(want)]);
+            assert_eq!(c.config.theme, want);
+            assert_eq!(Config::load_from([store.clone()]).theme, want, "persisted");
+        }
+    }
+
+    #[test]
+    fn other_actions_return_no_effects_and_a_second_new_keeps_the_draft() {
+        let _g = lock();
+        let mut c = app_of(vec![]);
+        assert!(c.dispatch(Action::NewCommand).is_empty());
+        c.editing.as_mut().unwrap().entry.command = "typed".into();
+        assert!(c.dispatch(Action::NewCommand).is_empty());
+        assert_eq!(c.editing.as_ref().unwrap().entry.command, "typed", "the draft survives a second New");
+        assert!(c.dispatch(Action::CliHelp).is_empty());
+        assert!(c.dispatch(Action::About).is_empty());
+        assert!(c.dispatch(Action::StartAll).is_empty());
+    }
+
+    // ---------- quit rules ----------
+
+    #[test]
+    fn quit_without_running_commands_closes_immediately() {
+        let _g = lock();
+        let mut c = app_of(vec![ent("idle", "sleep 30", "")]);
+        assert!(!c.any_active());
+        assert_eq!(c.dispatch(Action::Quit), vec![Effect::Close]);
+        assert!(c.quit_ok);
+        assert!(!c.confirm_quit);
+    }
+
+    #[test]
+    fn quit_with_running_commands_asks_first_then_goes_through_once_confirmed() {
+        let _g = lock();
+        let h = &mut H::of(vec![ent("busy", "sleep 30", "")]);
+        h.app.procs[0].start(&h.app.config.entries[0]);
+        assert!(h.app.any_active());
+        assert_eq!(h.app.dispatch(Action::Quit), vec![Effect::Focus]);
+        assert!(h.app.confirm_quit);
+        assert!(!h.app.quit_ok);
+
+        assert_eq!(h.app.confirm_quit_now(), Effect::Close);
+        assert!(h.app.quit_ok);
+        // once confirmed, a second quit request goes straight through
+        assert_eq!(h.app.dispatch(Action::Quit), vec![Effect::Close]);
+    }
+
+    #[test]
+    fn closing_the_window_is_cancelled_only_while_something_runs_and_is_unconfirmed() {
+        let _g = lock();
+        let mut idle = app_of(vec![ent("idle", "sleep 30", "")]);
+        assert!(!idle.close_requested());
+        assert!(!idle.confirm_quit);
+
+        let mut busy = H::of(vec![ent("busy", "sleep 30", "")]);
+        busy.app.procs[0].start(&busy.app.config.entries[0]);
+        assert!(busy.app.close_requested());
+        assert!(busy.app.confirm_quit);
+
+        busy.app.confirm_quit = false;
+        busy.app.quit_ok = true;
+        assert!(!busy.app.close_requested());
+        assert!(!busy.app.confirm_quit);
+    }
+
+    #[test]
+    fn a_blocked_native_quit_asks_for_confirmation() {
+        let mut c = app_of(vec![]);
+        assert_eq!(c.quit_blocked(), Effect::Focus);
+        assert!(c.confirm_quit);
+    }
+
+    #[test]
+    fn quit_check_lists_the_running_commands_or_closes_when_none_are_left() {
+        let _g = lock();
+        let mut h = H::of(vec![ent("a", "sleep 30", ""), ent("b", "sleep 30", ""), ent("c", "sleep 30", "")]);
+        h.app.procs[0].start(&h.app.config.entries[0]);
+        h.app.procs[2].start(&h.app.config.entries[2]);
+        h.app.confirm_quit = true;
+        assert_eq!(h.app.quit_check(), Ok(vec!["a".to_string(), "c".to_string()]));
+        assert!(h.app.confirm_quit && !h.app.quit_ok);
+
+        h.app.cancel_quit();
+        assert!(!h.app.confirm_quit);
+
+        // Nothing in the list runs any more: there is nothing to ask about.
+        runner::shutdown(&h.app.procs);
+        h.app.confirm_quit = true;
+        assert_eq!(h.app.quit_check(), Err(Effect::Close));
+        assert!(!h.app.confirm_quit);
+        assert!(h.app.quit_ok);
+    }
+}
