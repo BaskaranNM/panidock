@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch or PR replaces a run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-latest }
+          - { name: linux, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Linux build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-dejavu-core
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Style is the same on both systems, so check it once.
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      # Each system compiles its own platform code, so lint on both.
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The window tests drive rust-glass without a GPU or a display.
+      - name: Test
+        run: cargo test --locked --release

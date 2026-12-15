@@ -61,7 +61,21 @@ The window is drawn on the GPU (Metal on macOS, Vulkan on Linux), so Linux needs
 driver at run time. Light and dark follow the system unless View > Theme says otherwise.
 
 Linux build needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
-`.github/workflows/release.yml` builds macOS (arm64, x64) and Linux binaries per OS.
+## CI and releases
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request: `cargo fmt --check`
+(Linux), `cargo clippy -- -D warnings` and the tests on macOS and Linux.
+
+`.github/workflows/release.yml` builds the optimized binary for macOS arm64, macOS x64 and Linux x64.
+Push a tag that matches the version in `Cargo.toml` to publish a GitHub Release with the archives and
+their SHA-256 files:
+
+    git tag v0.1.0 && git push origin v0.1.0
+
+"Run workflow" on the release workflow builds the same archives as downloadable workflow artifacts
+without publishing anything. The binaries are not code-signed: on macOS a downloaded copy is
+quarantined, so run `xattr -d com.apple.quarantine panidock` once (or allow it in System Settings >
+Privacy & Security).
 
 ## Agents and the CLI
 
