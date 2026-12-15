@@ -1096,19 +1096,19 @@ mod tests {
     #[test]
     fn has_live_tracks_running_processes() {
         let (_env, _g) = exclusive();
-        // Nothing else is running while we hold the gate exclusively; allow stragglers to drain.
-        assert!(wait_secs(8, || !has_live()), "live pids left over: {:?}", live_pids());
-
+        // Tests in other modules start processes without taking the gate, so this judges only its
+        // own pid and waits for the rest to finish before expecting an empty registry.
         let p = Proc::new();
         let _r = Reaper::new(&p);
         p.start(&entry("sleep 46", false));
         let pid = wait_running(&p);
         assert!(has_live());
-        assert_eq!(*live_pids(), vec![pid]);
+        assert!(live_pids().contains(&pid));
 
         p.stop();
         assert!(wait_for(&p, |s| *s == Status::Stopped));
-        assert!(!has_live());
+        assert!(wait_secs(8, || !live_pids().contains(&pid)), "{pid} is still registered");
+        assert!(wait_secs(60, || !has_live()), "live pids left over: {:?}", live_pids());
     }
 
     #[test]
