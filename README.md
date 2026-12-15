@@ -1,6 +1,6 @@
 # Panidock
 
-A small native GUI (Rust + egui) to run long-lived commands such as SSH tunnels. Each command
+A small native GUI (Rust + [rust-glass](https://crates.io/crates/rust-glass), drawn in the Liquid Glass style) to run long-lived commands such as SSH tunnels. Each command
 has Start / Stop / Restart, a live status (Running with pid and uptime, Stopped, Exited with code,
 Failed) and its own output pane. Commands persist across launches.
 
@@ -38,7 +38,10 @@ Tunnels run with stdin closed, so use key auth and `-o BatchMode=yes -o ExitOnFo
     cargo run --release            # local
     cargo build --release          # binary in target/release/
 
-Linux needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
+The window is drawn on the GPU (Metal on macOS, Vulkan on Linux), so Linux needs a Vulkan
+driver at run time. Light and dark follow the system unless View > Theme says otherwise.
+
+Linux build needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
 `.github/workflows/release.yml` builds macOS (arm64, x64) and Linux binaries per OS.
 
 ## Agents and the CLI

@@ -1,0 +1,1782 @@
+//! The Panidock window, drawn with rust-glass (Liquid Glass). All state and behaviour live in
+//! `Core`; this file only draws it and turns clicks into `Act`s and `Action`s.
+
+use crate::ansi;
+use crate::core::{Act, Core, Effect, GroupAct, StatusKind, status_label};
+use crate::ctl;
+use crate::menu::{self, Action, Item};
+use crate::runner::{Proc, Status, Stream};
+use rust_glass::accessibility::Role;
+use rust_glass::context::{Cursor, HostCommand};
+use rust_glass::prelude::*;
+use rust_glass::{Painter, Waker};
+use rust_glass::text::TextLayout;
+use rust_glass::widgets::popup::popup;
+use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const LOG_FONT: f32 = 12.5;
+const LOG_ROW_H: f32 = 17.0;
+const TAG_W: f32 = 38.0;
+/// Longest stretch of one log line that is laid out; the rest is cut so a megabyte of base64
+/// cannot stall a frame.
+const MAX_SHOWN: usize = 4096;
+const ROW_H: f32 = 66.0;
+const HEAD_H: f32 = 40.0;
+const GAP: f32 = 8.0;
+const MARGIN: f32 = 14.0;
+const BAR_H: f32 = 54.0;
+const MENU_H: f32 = 40.0;
+
+static WAKER: OnceLock<Waker> = OnceLock::new();
+
+/// Ask the window for a frame from any thread (control channel, native menu, quit hook).
+pub fn wake() {
+    if let Some(w) = WAKER.get() {
+        w.wake();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    dark: bool,
+    text: Color,
+    sub: Color,
+    faint: Color,
+    card: Color,
+    card_sel: Color,
+    line: Color,
+    button: Color,
+    blue: Color,
+    green: Color,
+    red: Color,
+    amber: Color,
+    on_accent: Color,
+    log_bg: Color,
+}
+
+impl Look {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Look {
+                dark,
+                text: Color::hex(0xF2F2F7),
+                sub: Color::hex(0xC7C7D1),
+                faint: Color::hex(0x9A9AA8),
+                card: Color::white(0.07),
+                card_sel: Color::white(0.13),
+                line: Color::white(0.12),
+                button: Color::white(0.16),
+                blue: Color::hex(0x0A84FF),
+                green: Color::hex(0x30D158),
+                red: Color::hex(0xFF453A),
+                amber: Color::hex(0xFF9F0A),
+                on_accent: Color::WHITE,
+                log_bg: Color::black(0.42),
+            }
+        } else {
+            Look {
+                dark,
+                text: Color::hex(0x1C1C1E),
+                sub: Color::hex(0x48484A),
+                faint: Color::hex(0x6E6E78),
+                card: Color::white(0.62),
+                card_sel: Color::white(0.88),
+                line: Color::black(0.09),
+                button: Color::black(0.07),
+                blue: Color::hex(0x007AFF),
+                green: Color::hex(0x28A745),
+                red: Color::hex(0xE5352B),
+                amber: Color::hex(0xD97706),
+                on_accent: Color::WHITE,
+                log_bg: Color::white(0.72),
+            }
+        }
+    }
+
+    fn status(&self, kind: StatusKind) -> Color {
+        match kind {
+            StatusKind::Idle => self.faint,
+            StatusKind::Good => self.green,
+            StatusKind::Busy => self.amber,
+            StatusKind::Bad => self.red,
+        }
+    }
+}
+
+/// Icons the glass set does not have are drawn here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Glyph {
+    Play,
+    Stop,
+    Restart,
+    More,
+    Clear,
+    Plus,
+}
+
+fn draw_glyph(p: &mut Painter, c: Vec2, size: f32, glyph: Glyph, color: Color) {
+    match glyph {
+        Glyph::Play => p.icon(c, size, Icon::Play, color),
+        Glyph::More => p.icon(c, size, Icon::Ellipsis, color),
+        Glyph::Plus => p.icon(c, size, Icon::Plus, color),
+        Glyph::Stop => {
+            let s = size * 0.46;
+            p.fill(Rect::from_center_size(c, Vec2::splat(s)), s * 0.22, color);
+        }
+        Glyph::Restart => {
+            let r = size * 0.32;
+            let w = size * 0.1;
+            let start = -std::f32::consts::FRAC_PI_4;
+            let sweep = std::f32::consts::PI * 1.5;
+            p.arc(c, r, w, start, sweep, color, color);
+            // Arrow head at the end of the arc, pointing along it.
+            let end = start + sweep;
+            let tip = c + vec2(end.cos(), end.sin()) * r;
+            let along = vec2(-end.sin(), end.cos());
+            let across = vec2(end.cos(), end.sin());
+            let head = size * 0.17;
+            let front = tip + along * head * 0.55;
+            p.line(front, front - along * head + across * head, w, color);
+            p.line(front, front - along * head - across * head, w, color);
+        }
+        Glyph::Clear => {
+            // An eraser: a slanted block above a baseline.
+            let u = size * 0.1;
+            p.line(c + vec2(-2.4, 2.0) * u, c + vec2(1.6, -2.0) * u, u * 3.6, color);
+            p.line(c + vec2(-3.4, 4.2) * u, c + vec2(3.4, 4.2) * u, u * 0.9, color);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Fill(Color),
+    Plain,
+}
+
+fn lay(ui: &mut Ui, text: &str, size: f32, weight: Weight, mono: bool) -> Rc<TextLayout> {
+    let mut style = TextStyle::new(size).weight(weight);
+    if mono {
+        style = style.mono();
+    }
+    ui.layout_text(text, &style)
+}
+
+/// `text` shortened with an ellipsis until it fits `max` points.
+fn fit(ui: &mut Ui, text: &str, size: f32, weight: Weight, mono: bool, max: f32) -> Rc<TextLayout> {
+    let full = lay(ui, text, size, weight, mono);
+    if full.size.x <= max {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().take(400).collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cut: String = chars[..mid].iter().collect::<String>() + "…";
+        if lay(ui, &cut, size, weight, mono).size.x <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut: String = chars[..lo].iter().collect::<String>() + "…";
+    lay(ui, &cut, size, weight, mono)
+}
+
+fn put(ui: &mut Ui, at: Vec2, layout: &Rc<TextLayout>, color: Color) {
+    ui.painter().text(at, layout, color);
+}
+
+/// Text with its left edge at `x` and its middle on `cy`; returns the width.
+fn put_mid(ui: &mut Ui, x: f32, cy: f32, text: &str, size: f32, weight: Weight, color: Color) -> f32 {
+    let l = lay(ui, text, size, weight, false);
+    put(ui, vec2(x, cy - l.size.y * 0.5), &l, color);
+    l.size.x
+}
+
+/// A small rounded status label; returns its width.
+fn pill(ui: &mut Ui, x: f32, cy: f32, text: &str, color: Color) -> f32 {
+    let l = lay(ui, text, 11.5, Weight::Semibold, false);
+    let w = l.size.x + 18.0;
+    let r = Rect::from_min_size(vec2(x, cy - 10.0), vec2(w, 20.0));
+    ui.painter().fill(r, Corner::Capsule, color.alpha(0.18));
+    put(ui, vec2(x + 9.0, cy - l.size.y * 0.5), &l, color);
+    w
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every clickable thing drawn this frame, by its tooltip or label, for the tests.
+    pub(crate) static HITS: std::cell::RefCell<Vec<(String, Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record(name: &str, rect: Rect) {
+    HITS.with(|h| h.borrow_mut().push((name.to_string(), rect)));
+}
+
+#[cfg(not(test))]
+fn record(_: &str, _: Rect) {}
+
+/// Like `record`, for names that are built with `format!`: nothing is built in release builds.
+#[cfg(test)]
+fn record_with(name: impl FnOnce() -> String, rect: Rect) {
+    record(&name(), rect);
+}
+
+#[cfg(not(test))]
+fn record_with(_: impl FnOnce() -> String, _: Rect) {}
+
+/// A clickable area that works from the keyboard and for screen readers too.
+fn press_area(ui: &mut Ui, id: Id, rect: Rect, label: &str) -> Response {
+    let r = ui.interact(id, rect, Sense::Click);
+    ui.ctx.focusable(r.id);
+    if r.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    if let Some(n) = ui.access(r.id, Role::Button, rect) {
+        n.label(label);
+    }
+    r
+}
+
+fn paint_button(ui: &mut Ui, look: &Look, r: &Response, tone: Tone) -> Color {
+    let (bg, fg) = match tone {
+        Tone::Fill(c) => (c, look.on_accent),
+        Tone::Plain => (look.button, look.text),
+    };
+    let bg = if r.held {
+        bg.lerp(Color::BLACK, 0.18)
+    } else if r.hovered {
+        bg.lerp(Color::WHITE, 0.14)
+    } else {
+        bg
+    };
+    ui.painter().fill(r.rect, Corner::Capsule, bg);
+    fg
+}
+
+/// A round-ended button with one icon. The tooltip says what it does.
+fn icon_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, glyph: Glyph, tip: &str, tone: Tone) -> bool {
+    let id = ui.make_id(id);
+    let r = press_area(ui, id, rect, tip);
+    record(tip, rect);
+    let fg = paint_button(ui, look, &r, tone);
+    let size = rect.height() * 0.6;
+    draw_glyph(&mut ui.painter(), rect.center(), size, glyph, fg);
+    ui.focus_ring(r.id, rect, Corner::Capsule);
+    let clicked = r.clicked;
+    r.on_hover_text(ui, tip);
+    clicked
+}
+
+/// A round-ended button with a label, and an optional icon before it.
+#[allow(clippy::too_many_arguments)]
+fn text_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, glyph: Option<Glyph>, label: &str, tip: &str, tone: Tone) -> bool {
+    let id = ui.make_id(id);
+    let r = press_area(ui, id, rect, label);
+    record(label, rect);
+    let fg = paint_button(ui, look, &r, tone);
+    let l = lay(ui, label, 13.5, Weight::Semibold, false);
+    let icon = if glyph.is_some() { 16.0 + 6.0 } else { 0.0 };
+    let mut x = rect.center().x - (l.size.x + icon) * 0.5;
+    if let Some(g) = glyph {
+        draw_glyph(&mut ui.painter(), vec2(x + 8.0, rect.center().y), 16.0, g, fg);
+        x += icon;
+    }
+    put(ui, vec2(x, rect.center().y - l.size.y * 0.5), &l, fg);
+    ui.focus_ring(r.id, rect, Corner::Capsule);
+    let clicked = r.clicked;
+    r.on_hover_text(ui, tip);
+    clicked
+}
+
+/// A library button for dialogs; recorded for the tests.
+fn dialog_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
+    let mut b = Button::new(label).width(96.0);
+    if prominent {
+        b = b.prominent();
+    }
+    let r = ui.add(b);
+    record(label, r.rect);
+    r.clicked
+}
+
+/// A question with Cancel and a confirming button. Returns true when confirmed; `open` is
+/// cleared on either answer and on Escape.
+fn confirm_dialog(ctx: &mut Context, id: &'static str, open: &mut bool, title: &str, text: &str, confirm: &str) -> bool {
+    let (mut ok, mut cancel) = (false, false);
+    modal(ctx, Id::new(id), open, 400.0, |ui| {
+        ui.subheading(title);
+        let color = ui.surface.secondary_color();
+        let style = TextStyle::new(ui.ctx.theme.body_size).wrap(ui.available_width());
+        ui.styled_text(text, style, color);
+        ui.space(10.0);
+        ui.horizontal_right(|ui| {
+            if dialog_button(ui, "Cancel", false) {
+                cancel = true;
+            }
+            if dialog_button(ui, confirm, true) {
+                ok = true;
+            }
+        });
+    });
+    if ok || cancel {
+        *open = false;
+    }
+    ok
+}
+
+/// One entry of a "more" menu.
+struct MenuRow {
+    icon: Option<Icon>,
+    label: &'static str,
+    destructive: bool,
+}
+
+const fn mrow(icon: Option<Icon>, label: &'static str) -> MenuRow {
+    MenuRow { icon, label, destructive: false }
+}
+
+/// A "⋯" button and the menu it opens; returns the chosen row.
+fn more_menu(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, width: f32, rows: &[MenuRow]) -> Option<usize> {
+    let key = ui.make_id(id);
+    let r = press_area(ui, key, rect, "More");
+    record("More", rect);
+    if r.clicked && !ui.ctx.popup_open(key) {
+        ui.ctx.set_popup(key, true);
+    }
+    let fg = paint_button(ui, look, &r, Tone::Plain);
+    draw_glyph(&mut ui.painter(), rect.center(), rect.height() * 0.6, Glyph::More, fg);
+    ui.focus_ring(r.id, rect, Corner::Capsule);
+    r.on_hover_text(ui, "More");
+
+    let mut chosen = None;
+    popup(ui.ctx, key, rect, width, |pui| {
+        for (i, row) in rows.iter().enumerate() {
+            let mut item = MenuItem::new(row.label);
+            if let Some(icon) = row.icon {
+                item = item.icon(icon);
+            }
+            if row.destructive {
+                item = item.destructive();
+            }
+            let r = pui.add(item);
+            record(row.label, r.rect);
+            if r.clicked {
+                chosen = Some(i);
+            }
+        }
+    });
+    if chosen.is_some() {
+        ui.ctx.set_popup(key, false);
+    }
+    chosen
+}
+
+/// What `draw_list` hands back: the clicks, in order.
+type Acts = Vec<Act>;
+
+fn status_text(status: &Status, look: &Look) -> (Color, String) {
+    let (kind, label) = status_label(status);
+    (look.status(kind), label)
+}
+
+pub struct Gui {
+    core: Core,
+    sys_dark: bool,
+    /// Whether to ask the OS for light or dark each frame (off in tests, which set `sys_dark`).
+    poll_system: bool,
+    /// The log pane follows new output until the user scrolls up.
+    follow: bool,
+    /// The command whose log the pane showed last frame.
+    shown: Option<usize>,
+    /// How many log lines the scroll area has been laid out for.
+    log_seen: usize,
+    /// The notice a toast was already shown for.
+    toasted: Option<Instant>,
+    /// Text of the alert dialogs, kept so they can fade out after their state is gone.
+    delete_text: String,
+    quit_text: String,
+    /// The in-window menu bar, for platforms without a global one.
+    show_menu: bool,
+}
+
+impl Gui {
+    pub fn new() -> Self {
+        Gui::with_core(Core::new(wake))
+    }
+
+    fn with_core(core: Core) -> Self {
+        Gui {
+            core,
+            sys_dark: true,
+            poll_system: !cfg!(test),
+            follow: true,
+            shown: None,
+            log_seen: 0,
+            toasted: None,
+            delete_text: String::new(),
+            quit_text: String::new(),
+            show_menu: !cfg!(target_os = "macos"),
+        }
+    }
+
+    /// A `Gui` with no disk, network or control-channel access.
+    #[cfg(test)]
+    pub(crate) fn for_test(config: crate::model::Config) -> Self {
+        Gui::with_core(Core::for_test(config))
+    }
+
+    fn dark(&self) -> bool {
+        match self.core.config.theme {
+            1 => false,
+            2 => true,
+            _ => self.sys_dark,
+        }
+    }
+
+    fn apply(&self, ctx: &mut Context, effect: Effect) {
+        match effect {
+            Effect::Close => ctx.host_commands.push(HostCommand::Close),
+            Effect::Focus => ctx.show_window(),
+            Effect::ApplyTheme(_) => ctx.request_repaint(),
+        }
+    }
+
+    pub(crate) fn dispatch(&mut self, ctx: &mut Context, action: Action) {
+        for effect in self.core.dispatch(action) {
+            self.apply(ctx, effect);
+        }
+    }
+
+    /// One frame.
+    pub(crate) fn frame(&mut self, ctx: &mut Context) {
+        // Status, uptime and logs change on background threads, so poll while anything runs.
+        if self.core.any_active() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if self.core.config.theme == 0 {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            #[cfg(target_os = "macos")]
+            if self.poll_system {
+                self.sys_dark = crate::macmenu::system_dark();
+            }
+        }
+        self.core.sync_control();
+        for action in menu::drain() {
+            self.dispatch(ctx, action);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::macmenu::sync_theme(self.core.config.theme);
+            crate::macmenu::sync_login(self.core.login_enabled);
+            // The macOS menu, Cmd+Q and the Dock quit without a window close; macquit blocks those.
+            if crate::macquit::REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let effect = self.core.quit_blocked();
+                self.apply(ctx, effect);
+            }
+        }
+
+        let look = Look::new(self.dark());
+        ctx.theme.dark = look.dark;
+        ctx.theme.accent = look.blue;
+        self.core.expire_notice();
+        self.toast_notice(ctx);
+
+        paint_background(ctx, &look);
+        clear_hits();
+
+        let screen = ctx.screen;
+        let width = screen.width() - 2.0 * MARGIN;
+        let mut y = MARGIN;
+        if self.show_menu {
+            self.menu_bar(ctx, rect(MARGIN, y, width, MENU_H));
+            y += MENU_H + GAP;
+        }
+        self.top_bar(ctx, &look, rect(MARGIN, y, width, BAR_H));
+        y += BAR_H + GAP + 4.0;
+
+        let log_h = (screen.height() * 0.32).clamp(150.0, 300.0);
+        let log_top = (screen.height() - MARGIN - log_h).max(y + 80.0);
+        let list = rect(MARGIN, y, width, (log_top - GAP - y).max(60.0));
+        let logs = rect(MARGIN, log_top, width, (screen.height() - MARGIN - log_top).max(80.0));
+
+        let acts = region(ctx, "list", list, |ui| draw_list(ui, &look, &self.core));
+        for act in acts {
+            self.core.act(act);
+        }
+        self.log_pane(ctx, &look, logs);
+
+        self.dialogs(ctx, &look);
+    }
+
+    fn toast_notice(&mut self, ctx: &mut Context) {
+        let Some((msg, at)) = self.core.notice.clone() else { return };
+        if self.toasted != Some(at) {
+            self.toasted = Some(at);
+            ctx.toast(Some(Icon::Info), msg);
+        }
+    }
+
+    /// In-window menu bar for platforms without a global one.
+    fn menu_bar(&self, ctx: &mut Context, area: Rect) {
+        Panel::new("menubar", area).corner(Corner::Capsule).padding(0.0).show(ctx, |ui| {
+            let mut x = area.min.x + 12.0;
+            for (title, items) in menu::MENUS {
+                let mut close = false;
+                let slot = rect(x, area.min.y + (area.height() - 36.0) * 0.5, 220.0, 36.0);
+                let m = ui.in_rect(("menu", *title), slot, |ui| {
+                    MenuButton::new(title).menu_width(230.0).show(ui, |ui| {
+                        for item in *items {
+                            match item {
+                                Item::Sep => ui.separator(),
+                                Item::Act(a, label) => {
+                                    let checked = match (a.theme(), *a) {
+                                        (Some(t), _) => self.core.config.theme == t,
+                                        (None, Action::ToggleLogin) => self.core.login_enabled,
+                                        _ => false,
+                                    };
+                                    let r = ui.add(MenuItem::new(label).checked(checked));
+                                    record(label, r.rect);
+                                    if r.clicked {
+                                        menu::push(*a);
+                                        close = true;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                });
+                record_with(|| format!("menu {title}"), m.rect);
+                if close {
+                    ui.ctx.set_popup(m.id, false);
+                }
+                x += m.rect.width() + 4.0;
+            }
+        });
+    }
+
+    fn top_bar(&mut self, ctx: &mut Context, look: &Look, area: Rect) {
+        let procs = &self.core.procs;
+        let running = procs.iter().filter(|p| matches!(p.status(), Status::Running { .. })).count();
+        let total = procs.len();
+        let all_active = total > 0 && procs.iter().all(Proc::is_active);
+        let mut acts: Vec<Action> = Vec::new();
+        Panel::new("top", area).corner(Corner::Radius(24.0)).padding(0.0).show(ctx, |ui| {
+            let cy = area.center().y;
+            let w = put_mid(ui, area.min.x + 22.0, cy, "Panidock", 20.0, Weight::Bold, look.blue);
+            let color = if running > 0 { look.green } else { look.faint };
+            pill(ui, area.min.x + 22.0 + w + 14.0, cy, &format!("{running}/{total} running"), color);
+
+            let right = area.max.x - 14.0;
+            let toggle = rect(right - 40.0, cy - 15.0, 40.0, 30.0);
+            let add = rect(toggle.min.x - 8.0 - 96.0, cy - 15.0, 96.0, 30.0);
+            if text_button(ui, look, "add", add, Some(Glyph::Plus), "Add", "Add a command", Tone::Fill(look.blue)) {
+                acts.push(Action::NewCommand);
+            }
+            if all_active {
+                if icon_button(ui, look, "all", toggle, Glyph::Stop, "Stop all commands", Tone::Fill(look.red)) {
+                    acts.push(Action::StopAll);
+                }
+            } else if icon_button(ui, look, "all", toggle, Glyph::Play, "Start all commands", Tone::Fill(look.green)) {
+                acts.push(Action::StartAll);
+            }
+        });
+        for a in acts {
+            menu::push(a);
+        }
+    }
+
+    fn log_pane(&mut self, ctx: &mut Context, look: &Look, area: Rect) {
+        let selected = self.core.selected.filter(|&i| i < self.core.procs.len());
+        if selected != self.shown {
+            self.shown = selected;
+            self.follow = true;
+        }
+        let core = &self.core;
+        let follow = &mut self.follow;
+        let seen = &mut self.log_seen;
+        region(ctx, "logs", area, |ui| {
+            ui.painter().fill(area, Corner::Radius(22.0), look.log_bg);
+            ui.painter().stroke(area, Corner::Radius(22.0), 1.0, look.line);
+            let Some(idx) = selected else {
+                put_mid(ui, area.min.x + 22.0, area.min.y + 28.0, "Select a command to see its output.", 13.5, Weight::Regular, look.faint);
+                return;
+            };
+            let proc = core.procs[idx].clone();
+            let cy = area.min.y + 26.0;
+            let mut x = area.min.x + 22.0;
+            let title = format!("Output  ·  {}", core.config.entries[idx].name);
+            let title = fit(ui, &title, 14.0, Weight::Semibold, false, (area.width() - 330.0).max(80.0));
+            put(ui, vec2(x, cy - title.size.y * 0.5), &title, look.text);
+            x += title.size.x + 12.0;
+            if proc.is_active() {
+                x += pill(ui, x, cy, "live", look.green) + 6.0;
+            }
+            x += pill(ui, x, cy, "stdout", look.green) + 6.0;
+            pill(ui, x, cy, "stderr", look.red);
+            let clear = rect(area.max.x - 22.0 - 36.0, cy - 14.0, 36.0, 28.0);
+            if icon_button(ui, look, "clear", clear, Glyph::Clear, "Clear output", Tone::Plain) {
+                proc.clear_logs();
+            }
+            let body = rect(area.min.x + 12.0, area.min.y + 50.0, area.width() - 24.0, area.height() - 62.0);
+            draw_log(ui, look, &proc, body, follow, seen);
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &mut Context, look: &Look) {
+        self.edit_dialog(ctx, look);
+        self.rename_dialog(ctx);
+        self.delete_dialog(ctx);
+        self.quit_dialog(ctx);
+        self.about_dialog(ctx);
+        self.cli_dialog(ctx);
+    }
+
+    fn edit_dialog(&mut self, ctx: &mut Context, look: &Look) {
+        let groups: Vec<String> = self.core.config.group_names().into_iter().filter(|g| !g.is_empty()).collect();
+        let mut open = self.core.editing.is_some();
+        let (mut save, mut ok) = (false, false);
+        let core = &mut self.core;
+        modal(ctx, Id::new("edit"), &mut open, 520.0, |ui| {
+            let Some(ed) = core.editing.as_mut() else { return };
+            let title = if ed.is_new { "Add command" } else { "Edit command" };
+            ui.subheading(title);
+            ui.secondary("Runs through your login shell. Output appears when you select it.");
+            ui.space(6.0);
+            ui.caption("Name");
+            ui.add(TextEdit::new(&mut ed.entry.name).hint("db tunnel").width(480.0));
+            ui.caption("Command");
+            ui.add(TextEdit::new(&mut ed.entry.command).hint("ssh -N -L 5432:db.internal:5432 bastion").rows(3).width(480.0));
+            ui.caption("Group");
+            ui.horizontal(|ui| {
+                let w = if groups.is_empty() { 480.0 } else { 350.0 };
+                ui.add(TextEdit::new(&mut ed.entry.group).hint("optional, e.g. staging").width(w));
+                if !groups.is_empty() {
+                    let mut close = false;
+                    let m = MenuButton::new("Existing").chevron().menu_width(200.0).show(ui, |ui| {
+                        for g in &groups {
+                            let r = ui.add(MenuItem::new(g).checked(ed.entry.group == *g));
+                            record_with(|| format!("group {g}"), r.rect);
+                            if r.clicked {
+                                ed.entry.group = g.clone();
+                                close = true;
+                            }
+                        }
+                    });
+                    record("Existing", m.rect);
+                    if close {
+                        ui.ctx.set_popup(m.id, false);
+                    }
+                }
+            });
+            ui.caption("Working dir");
+            ui.add(TextEdit::new(&mut ed.entry.cwd).hint("optional, ~ allowed").width(480.0));
+            ui.space(4.0);
+            ui.checkbox(&mut ed.entry.autostart, "Start automatically when Panidock opens");
+            ui.checkbox(&mut ed.entry.auto_restart, "Restart automatically if it exits unexpectedly");
+            ui.space(10.0);
+            let can_save = !ed.entry.command.trim().is_empty();
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Cancel", false) {
+                    ok = true;
+                }
+                if ui.add_enabled(can_save, |ui| dialog_button(ui, "Save", true)) {
+                    save = true;
+                }
+            });
+            let _ = look;
+        });
+        if save {
+            core.commit_edit();
+        } else if ok || (!open && core.editing.is_some()) {
+            core.editing = None;
+        }
+    }
+
+    fn rename_dialog(&mut self, ctx: &mut Context) {
+        let mut open = self.core.renaming.is_some();
+        let (mut ok, mut cancel) = (false, false);
+        let core = &mut self.core;
+        modal(ctx, Id::new("rename"), &mut open, 420.0, |ui| {
+            let Some((old, new)) = core.renaming.as_mut() else { return };
+            ui.subheading("Rename group");
+            ui.secondary(&format!("New name for “{old}”"));
+            ui.space(6.0);
+            ui.add(TextEdit::new(new).width(380.0));
+            ui.space(10.0);
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Cancel", false) {
+                    cancel = true;
+                }
+                if dialog_button(ui, "Rename", true) {
+                    ok = true;
+                }
+            });
+        });
+        if ok {
+            if let Some((old, new)) = core.renaming.take() {
+                core.rename_group(&old, &new);
+            }
+        } else if cancel || (!open && core.renaming.is_some()) {
+            core.renaming = None;
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &mut Context) {
+        let target = self.core.confirm_delete;
+        let name = target.and_then(|i| self.core.config.entries.get(i)).map(|e| e.name.clone());
+        if target.is_some() && name.is_none() {
+            self.core.confirm_delete = None;
+        }
+        if let Some(n) = &name {
+            self.delete_text = format!("Stop and delete “{n}”? This can't be undone.");
+        }
+        let mut open = name.is_some();
+        let confirmed = confirm_dialog(ctx, "delete", &mut open, "Delete command", &self.delete_text, "Delete");
+        if confirmed && let Some(i) = target {
+            self.core.delete(i);
+        }
+        if !open {
+            self.core.confirm_delete = None;
+        }
+    }
+
+    fn quit_dialog(&mut self, ctx: &mut Context) {
+        let mut open = false;
+        if self.core.confirm_quit {
+            match self.core.quit_check() {
+                Ok(names) => {
+                    let plural = if names.len() == 1 { "" } else { "s" };
+                    let mut text = format!("{} running command{plural} will be stopped.", names.len());
+                    for n in names.iter().take(6) {
+                        text.push_str(&format!("\n•  {n}"));
+                    }
+                    if names.len() > 6 {
+                        text.push_str(&format!("\n…and {} more", names.len() - 6));
+                    }
+                    self.quit_text = text;
+                    open = true;
+                }
+                Err(effect) => self.apply(ctx, effect),
+            }
+        }
+        let confirmed = confirm_dialog(ctx, "quit", &mut open, "Quit Panidock?", &self.quit_text, "Quit");
+        if confirmed {
+            let effect = self.core.confirm_quit_now();
+            self.apply(ctx, effect);
+        } else if !open && self.core.confirm_quit {
+            self.core.cancel_quit();
+        }
+    }
+
+    fn about_dialog(&mut self, ctx: &mut Context) {
+        let mut open = self.core.show_about;
+        let mut close = false;
+        modal(ctx, Id::new("about"), &mut open, 420.0, |ui| {
+            ui.subheading("Panidock");
+            ui.secondary(&format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.space(6.0);
+            ui.label("Run, group and watch long-lived commands such as SSH tunnels.");
+            ui.secondary("Commands die with the app, and agents can drive it through the panidock CLI.");
+            ui.space(10.0);
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Close", true) {
+                    close = true;
+                }
+            });
+        });
+        self.core.show_about = open && !close;
+    }
+
+    fn cli_dialog(&mut self, ctx: &mut Context) {
+        let mut open = self.core.show_cli;
+        let mut close = false;
+        modal(ctx, Id::new("cli"), &mut open, 620.0, |ui| {
+            ui.subheading("Command-line usage");
+            ui.secondary("Agents and scripts control this app through the same binary.");
+            ui.space(6.0);
+            let style = TextStyle::new(12.0).mono();
+            let color = ui.surface.secondary_color();
+            ui.styled_text(ctl::USAGE, style, color);
+            ui.space(10.0);
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Close", true) {
+                    close = true;
+                }
+            });
+        });
+        self.core.show_cli = open && !close;
+    }
+}
+
+fn clear_hits() {
+    #[cfg(test)]
+    HITS.with(|h| h.borrow_mut().clear());
+}
+
+impl App for Gui {
+    fn setup(&mut self, ctx: &mut Context) {
+        if let Some(w) = ctx.waker() {
+            let _ = WAKER.set(w);
+        }
+    }
+
+    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        self.frame(ctx);
+    }
+
+    /// Closing the window stops every command, so ask first when any is running.
+    fn close_requested(&mut self, ctx: &mut Context) -> bool {
+        let cancel = self.core.close_requested();
+        if cancel {
+            ctx.request_repaint();
+        }
+        !cancel
+    }
+
+    fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
+        self.sys_dark = window.theme().is_none_or(|t| t == rust_glass::winit::window::Theme::Dark);
+        #[cfg(target_os = "macos")]
+        {
+            crate::macquit::install(wake);
+            crate::macmenu::install(wake);
+        }
+    }
+}
+
+fn paint_background(ctx: &mut Context, look: &Look) {
+    let screen = ctx.screen.expand(64.0);
+    let (a, b, blob1, blob2) = if look.dark {
+        (Color::hex(0x15122E), Color::hex(0x0A2B3B), Color::hex(0x5B3FD1).alpha(0.55), Color::hex(0x0E9AA7).alpha(0.40))
+    } else {
+        (Color::hex(0xDCE7FF), Color::hex(0xF5DDF3), Color::hex(0x9DB8FF).alpha(0.70), Color::hex(0xFFC6A8).alpha(0.55))
+    };
+    let mut p = ctx.background();
+    p.gradient(screen, 0.0, a, b, vec2(0.9, 1.0));
+    let big = screen.width().max(screen.height()) * 0.5;
+    p.fill(Rect::from_center_size(vec2(screen.min.x + screen.width() * 0.2, screen.min.y + screen.height() * 0.25), Vec2::splat(big)), big * 0.5, blob1);
+    p.fill(Rect::from_center_size(vec2(screen.min.x + screen.width() * 0.85, screen.min.y + screen.height() * 0.8), Vec2::splat(big * 0.9)), big * 0.45, blob2);
+    p.blur(screen, 0.0, 90.0);
+}
+
+/// The command list: groups with their headers, and one card per command.
+fn draw_list(ui: &mut Ui, look: &Look, core: &Core) -> Acts {
+    let mut acts: Acts = Vec::new();
+    if core.config.entries.is_empty() {
+        let c = ui.available().center();
+        let l = lay(ui, "No commands yet", 19.0, Weight::Semibold, false);
+        put(ui, vec2(c.x - l.size.x * 0.5, c.y - 50.0), &l, look.text);
+        for (n, line) in ["Add one to run an SSH tunnel, dev server, or any long-running process,", "or use File > Import to load a shared set."].iter().enumerate() {
+            let l = lay(ui, line, 13.5, Weight::Regular, false);
+            put(ui, vec2(c.x - l.size.x * 0.5, c.y - 18.0 + n as f32 * 22.0), &l, look.faint);
+        }
+        return acts;
+    }
+    let groups = core.config.group_names();
+    let show_headers = groups.len() > 1 || groups.first().is_some_and(|g| !g.is_empty());
+    ui.spacing = GAP;
+    ScrollArea::new().id("cmds").show(ui, |ui| {
+        for g in &groups {
+            let idxs = core.group_indices(g);
+            let collapsed = show_headers && core.collapsed.contains(g);
+            if show_headers {
+                let r = ui.allocate(vec2(ui.available_width(), HEAD_H));
+                group_header(ui, look, core, g, &idxs, collapsed, r, &mut acts);
+            }
+            if collapsed {
+                continue;
+            }
+            for &i in &idxs {
+                let r = ui.allocate(vec2(ui.available_width(), ROW_H));
+                command_row(ui, look, core, i, r, &mut acts);
+            }
+            ui.space(8.0);
+        }
+    });
+    acts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn group_header(ui: &mut Ui, look: &Look, core: &Core, g: &str, idxs: &[usize], collapsed: bool, r: Rect, acts: &mut Acts) {
+    let running = idxs.iter().filter(|&&i| matches!(core.procs[i].status(), Status::Running { .. })).count();
+    let all_active = !idxs.is_empty() && idxs.iter().all(|&i| core.procs[i].is_active());
+    let cy = r.center().y;
+    let key = ("group", g.to_string());
+
+    let toggle = rect(r.max.x - 14.0 - 40.0, cy - 14.0, 40.0, 28.0);
+    let more = rect(toggle.min.x - 6.0 - 36.0, cy - 14.0, 36.0, 28.0);
+    let owned = g.to_string();
+    let mut rows = vec![mrow(None, "Restart all"), mrow(Some(Icon::Plus), "Add command here")];
+    let rename_at = if g.is_empty() {
+        None
+    } else {
+        rows.push(mrow(Some(Icon::Pencil), "Rename group"));
+        Some(rows.len() - 1)
+    };
+    rows.push(mrow(Some(Icon::Share), "Export group…"));
+    let export_at = rows.len() - 1;
+    match more_menu(ui, look, (&key, "more"), more, 210.0, &rows) {
+        Some(0) => acts.push(Act::Group(GroupAct::Restart, owned.clone())),
+        Some(1) => acts.push(Act::AddTo(owned.clone())),
+        Some(n) if Some(n) == rename_at => acts.push(Act::RenameGroup(owned.clone())),
+        Some(n) if n == export_at => acts.push(Act::ExportGroup(owned.clone())),
+        _ => {}
+    }
+    if all_active {
+        if icon_button(ui, look, (&key, "toggle"), toggle, Glyph::Stop, "Stop all in this group", Tone::Fill(look.red)) {
+            acts.push(Act::Group(GroupAct::Stop, owned.clone()));
+        }
+    } else if icon_button(ui, look, (&key, "toggle"), toggle, Glyph::Play, "Start all in this group", Tone::Fill(look.green)) {
+        acts.push(Act::Group(GroupAct::Start, owned.clone()));
+    }
+
+    // The title area folds and unfolds the group.
+    let title_area = rect(r.min.x, r.min.y, (more.min.x - r.min.x - 8.0).max(40.0), r.height());
+    let id = ui.make_id((&key, "fold"));
+    let resp = press_area(ui, id, title_area, if collapsed { "Expand group" } else { "Collapse group" });
+    record("fold", title_area);
+    let icon = if collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
+    ui.painter().icon(vec2(r.min.x + 14.0, cy), 15.0, icon, look.faint);
+    let title = if g.is_empty() { "Ungrouped" } else { g };
+    let title = fit(ui, title, 14.0, Weight::Semibold, false, (title_area.width() - 150.0).max(40.0));
+    put(ui, vec2(r.min.x + 30.0, cy - title.size.y * 0.5), &title, look.sub);
+    put_mid(ui, r.min.x + 30.0 + title.size.x + 10.0, cy, &format!("{running}/{} running", idxs.len()), 12.0, Weight::Regular, look.faint);
+    if resp.clicked {
+        acts.push(Act::Toggle(owned));
+    }
+}
+
+fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &mut Acts) {
+    let e = &core.config.entries[i];
+    let proc = &core.procs[i];
+    let (color, label) = status_text(&proc.status(), look);
+    let active = proc.is_active();
+    let selected = core.selected == Some(i);
+    let cy = r.center().y;
+    let key = ("row", e.id, i);
+
+    // The card goes first so its buttons, added after, win the clicks over it.
+    let card = ui.interact(ui.make_id((key, "card")), r, Sense::Click);
+    record_with(|| format!("row {i}"), r);
+    let fill = if selected || card.hovered { look.card_sel } else { look.card };
+    {
+        let mut p = ui.painter();
+        p.fill(r, Corner::Radius(18.0), fill);
+        p.stroke(r, Corner::Radius(18.0), if selected { 1.5 } else { 1.0 }, if selected { look.blue } else { look.line });
+        p.fill(rect(r.min.x + 8.0, r.min.y + 14.0, 4.0, r.height() - 28.0), Corner::Capsule, color);
+    }
+
+    let more = rect(r.max.x - 16.0 - 30.0, cy - 14.0, 30.0, 28.0);
+    let main = rect(more.min.x - 6.0 - 34.0, cy - 14.0, 34.0, 28.0);
+    let mut buttons_left = main.min.x;
+    let mut hit = false;
+    let rows = [
+        mrow(None, "Restart"),
+        mrow(Some(Icon::Pencil), "Edit"),
+        MenuRow { icon: Some(Icon::Trash), label: "Delete", destructive: true },
+    ];
+    match more_menu(ui, look, (key, "more"), more, 170.0, &rows) {
+        Some(0) => acts.push(Act::Restart(i)),
+        Some(1) => acts.push(Act::Edit(i)),
+        Some(2) => acts.push(Act::Delete(i)),
+        _ => {}
+    }
+    // Only what makes sense right now: Start when stopped, Restart and Stop when running.
+    if active {
+        let restart = rect(main.min.x - 6.0 - 34.0, cy - 14.0, 34.0, 28.0);
+        buttons_left = restart.min.x;
+        if icon_button(ui, look, (key, "stop"), main, Glyph::Stop, "Stop", Tone::Fill(look.red)) {
+            acts.push(Act::Stop(i));
+            hit = true;
+        }
+        if icon_button(ui, look, (key, "restart"), restart, Glyph::Restart, "Restart", Tone::Plain) {
+            acts.push(Act::Restart(i));
+            hit = true;
+        }
+    } else if icon_button(ui, look, (key, "start"), main, Glyph::Play, "Start", Tone::Fill(look.green)) {
+        acts.push(Act::Start(i));
+        hit = true;
+    }
+    let busy = ui.ctx.popup_open(ui.make_id((key, "more")));
+    if card.clicked && !hit && !busy {
+        acts.push(Act::Select(i));
+    }
+
+    let text_w = (buttons_left - r.min.x - 40.0).max(60.0);
+    let name = fit(ui, &e.name, 16.0, Weight::Semibold, false, (text_w - 150.0).max(80.0));
+    put(ui, vec2(r.min.x + 26.0, r.min.y + 12.0), &name, look.text);
+    let label = fit(ui, &label, 11.5, Weight::Semibold, false, (text_w - name.size.x - 30.0).max(40.0));
+    let pill_x = r.min.x + 26.0 + name.size.x + 10.0;
+    let pill_w = label.size.x + 18.0;
+    ui.painter().fill(rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - 10.0, pill_w, 20.0), Corner::Capsule, color.alpha(0.18));
+    put(ui, vec2(pill_x + 9.0, r.min.y + 12.0 + name.size.y * 0.5 - label.size.y * 0.5), &label, color);
+    let command = fit(ui, &e.command, 12.0, Weight::Regular, true, text_w);
+    put(ui, vec2(r.min.x + 26.0, r.max.y - 12.0 - command.size.y), &command, look.faint);
+}
+
+/// The log of one command, one row per line, newest at the bottom.
+fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool, seen: &mut usize) {
+    let total = proc.with_logs(|l| l.len());
+    let longest = proc.with_logs(|l| l.iter().map(|x| x.text.chars().count().min(MAX_SHOWN)).max().unwrap_or(0));
+    let advance = lay(ui, "MMMMMMMMMM", LOG_FONT, Weight::Regular, true).size.x / 10.0;
+    let content_w = (TAG_W + longest as f32 * advance + 24.0).clamp(body.width(), 60_000.0);
+    let max_y = (total as f32 * LOG_ROW_H - body.height()).max(0.0);
+    // The scroll area clamps to the content size of the previous frame. When lines were added,
+    // lay the frame out again so it knows the new end before we move to it.
+    let grew = total != *seen;
+    *seen = total;
+    if grew && *follow {
+        ui.ctx.request_relayout();
+    }
+
+    ui.in_rect("logbody", body, |ui| {
+        ui.spacing = 0.0;
+        if *follow {
+            let off = scroll_offset(ui, "logs");
+            set_scroll_offset(ui, "logs", vec2(off.x, max_y));
+        }
+        ScrollArea::both().id("logs").height(body.height()).content_width(content_w).show_rows(ui, LOG_ROW_H, total, |ui, range| {
+            ui.spacing = 0.0;
+            // Copy the visible rows out so the output threads are not blocked during layout.
+            let rows: Vec<(Stream, String)> = proc.with_logs(|logs| {
+                logs.iter().skip(range.start).take(range.len()).map(|l| (l.stream, l.text.clone())).collect()
+            });
+            for (stream, text) in &rows {
+                let row = ui.allocate(vec2(content_w, LOG_ROW_H));
+                let (tag, tag_color, text_color) = match stream {
+                    Stream::Out => ("OUT", look.green.alpha(0.7), look.green),
+                    Stream::Err => ("ERR", look.red, look.red),
+                    Stream::Sys => ("SYS", look.faint, look.sub),
+                };
+                if *stream == Stream::Err {
+                    ui.painter().fill(row, 0.0, look.red.alpha(0.10));
+                }
+                let tag = lay(ui, tag, 10.5, Weight::Semibold, true);
+                put(ui, vec2(row.min.x + 4.0, row.center().y - tag.size.y * 0.5), &tag, tag_color);
+                let mut x = row.min.x + TAG_W;
+                let shown: String = text.chars().take(MAX_SHOWN).collect();
+                for seg in ansi::parse(&shown, look.dark) {
+                    let color = seg.color.map_or(text_color, |c| Color::rgb(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0));
+                    let l = lay(ui, &seg.text, LOG_FONT, Weight::Regular, true);
+                    put(ui, vec2(x, row.center().y - l.size.y * 0.5), &l, color);
+                    x += l.size.x;
+                }
+            }
+        });
+        // Scrolled up: stop following. Back at the bottom: follow again.
+        if !(grew && *follow) {
+            *follow = scroll_offset(ui, "logs").y >= max_y - 4.0;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Config, Entry};
+    use crate::runner;
+    use crate::testutil::lock;
+    use rust_glass::input::{Event, Key};
+
+    pub(crate) fn ent(name: &str, command: &str, group: &str) -> Entry {
+        Entry { name: name.into(), command: command.into(), group: group.into(), ..Default::default() }
+    }
+
+    pub(crate) fn cfg(mut entries: Vec<Entry>) -> Config {
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.id = i as u64 + 1;
+        }
+        let mut c = Config::default();
+        c.next_id = entries.len() as u64;
+        c.entries = entries;
+        c
+    }
+
+    /// Drives the window with scripted input and no GPU.
+    struct Rig {
+        ctx: Context,
+        gui: Gui,
+        t: f64,
+    }
+
+    impl Rig {
+        fn new(entries: Vec<Entry>) -> Self {
+            // Another test's menu clicks must not leak into this one.
+            let _ = menu::drain();
+            let mut r = Rig { ctx: Context::new(), gui: Gui::for_test(cfg(entries)), t: 0.0 };
+            r.gui.setup(&mut r.ctx);
+            r.idle(3);
+            r
+        }
+
+        fn frame(&mut self, ev: &[Event]) {
+            self.t += 1.0 / 60.0;
+            for round in 0..4 {
+                let events = if round == 0 { ev } else { &[] };
+                self.ctx.begin_frame(vec2(980.0, 680.0), 1.0, self.t, events);
+                self.gui.update(&mut self.ctx, &FrameInfo::default());
+                self.ctx.end_frame();
+                if !self.ctx.wants_relayout() {
+                    break;
+                }
+            }
+        }
+
+        fn idle(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame(&[]);
+            }
+        }
+
+        fn click(&mut self, p: Vec2) {
+            self.frame(&[Event::PointerMoved(p)]);
+            self.frame(&[Event::PointerDown]);
+            self.frame(&[Event::PointerUp]);
+            self.idle(4);
+        }
+
+        fn rects(&self, name: &str) -> Vec<Rect> {
+            HITS.with(|h| h.borrow().iter().filter(|(n, _)| n == name).map(|(_, r)| *r).collect())
+        }
+
+        fn has(&self, name: &str) -> bool {
+            !self.rects(name).is_empty()
+        }
+
+        fn click_nth(&mut self, name: &str, n: usize) {
+            let r = *self.rects(name).get(n).unwrap_or_else(|| panic!("no {name} #{n}; have {:?}", self.names()));
+            self.click(r.center());
+        }
+
+        fn click_on(&mut self, name: &str) {
+            self.click_nth(name, 0);
+        }
+
+        /// Click something that opens a popup and let it finish opening.
+        fn open(&mut self, name: &str, n: usize) {
+            self.click_nth(name, n);
+            self.idle(30);
+        }
+
+        fn names(&self) -> Vec<String> {
+            HITS.with(|h| h.borrow().iter().map(|(n, _)| n.clone()).collect())
+        }
+
+        fn key(&mut self, k: Key) {
+            self.frame(&[Event::Key(k)]);
+            self.idle(4);
+        }
+
+        fn stop_all(&mut self) {
+            runner::shutdown(&self.gui.core.procs);
+        }
+    }
+
+    fn sleeper(name: &str, group: &str) -> Entry {
+        ent(name, "sleep 30", group)
+    }
+
+    #[track_caller]
+    fn wait_for(rig: &mut Rig, ok: impl Fn(&Gui) -> bool) {
+        for _ in 0..200 {
+            rig.idle(1);
+            if ok(&rig.gui) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out");
+    }
+
+    fn running(g: &Gui, i: usize) -> bool {
+        matches!(g.core.procs[i].status(), Status::Running { .. })
+    }
+
+    #[test]
+    fn empty_list_shows_the_hint_and_the_add_button_opens_the_editor() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        assert!(r.has("Add") && r.has("Start all commands"));
+        assert!(r.gui.core.editing.is_none());
+        r.click_on("Add");
+        let ed = r.gui.core.editing.as_ref().expect("editor opens");
+        assert!(ed.is_new);
+        assert!(r.has("Save") && r.has("Cancel"));
+    }
+
+    #[test]
+    fn start_button_runs_the_command_selects_it_and_turns_into_stop_and_restart() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        assert!(r.has("Start") && !r.has("Stop"));
+        r.click_nth("Start", 1);
+        wait_for(&mut r, |g| running(g, 1));
+        assert_eq!(r.gui.core.selected, Some(1));
+        assert!(!r.gui.core.procs[0].is_active());
+        assert!(r.has("Stop") && r.has("Restart"));
+        r.click_on("Stop");
+        wait_for(&mut r, |g| !g.core.procs[1].is_active());
+        r.idle(3);
+        assert!(!r.has("Stop"));
+        r.stop_all();
+    }
+
+    #[test]
+    fn restart_button_restarts_a_running_command() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.click_on("Start");
+        wait_for(&mut r, |g| running(g, 0));
+        let pid = match r.gui.core.procs[0].status() {
+            Status::Running { pid, .. } => pid,
+            s => panic!("{s:?}"),
+        };
+        r.click_on("Restart");
+        wait_for(&mut r, |g| matches!(g.core.procs[0].status(), Status::Running { pid: p, .. } if p != pid));
+        r.stop_all();
+    }
+
+    #[test]
+    fn clicking_a_card_selects_it_but_clicking_its_buttons_does_not_select_another() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        assert_eq!(r.gui.core.selected, Some(0));
+        let row = r.rects("row 1")[0];
+        r.click(vec2(row.min.x + 200.0, row.center().y));
+        assert_eq!(r.gui.core.selected, Some(1));
+
+        // The "more" button of row 0 opens its menu and leaves the selection alone.
+        r.open("More", 0);
+        assert_eq!(r.gui.core.selected, Some(1));
+        assert!(r.has("Edit") && r.has("Delete"));
+    }
+
+    #[test]
+    fn row_menu_edit_restart_and_delete() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        r.open("More", 1);
+        r.click_on("Edit");
+        let ed = r.gui.core.editing.take().expect("edit");
+        assert!(!ed.is_new);
+        assert_eq!(ed.entry.name, "b");
+
+        r.idle(30);
+        r.open("More", 0);
+        r.click_on("Delete");
+        assert_eq!(r.gui.core.confirm_delete, Some(0));
+        r.gui.core.confirm_delete = None;
+
+        r.idle(30);
+        r.open("More", 0);
+        r.click_on("Restart");
+        wait_for(&mut r, |g| running(g, 0));
+        r.stop_all();
+    }
+
+    #[test]
+    fn group_headers_fold_start_stop_and_offer_a_menu() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "web"), sleeper("c", "db")]);
+        assert_eq!(r.rects("fold").len(), 2);
+        assert!(r.has("row 0") && r.has("row 2"));
+
+        r.click_nth("fold", 0);
+        assert!(r.gui.core.collapsed.contains("web"));
+        assert!(!r.has("row 0") && r.has("row 2"));
+        r.click_nth("fold", 0);
+        assert!(r.gui.core.collapsed.is_empty());
+
+        r.click_nth("Start all in this group", 0);
+        wait_for(&mut r, |g| running(g, 0) && running(g, 1));
+        assert!(!r.gui.core.procs[2].is_active());
+        assert!(r.has("Stop all in this group"));
+        r.click_on("Stop all in this group");
+        wait_for(&mut r, |g| !g.core.procs[0].is_active() && !g.core.procs[1].is_active());
+
+        r.open("More", 0);
+        assert!(r.has("Restart all") && r.has("Add command here") && r.has("Rename group") && r.has("Export group…"));
+        r.click_on("Restart all");
+        wait_for(&mut r, |g| running(g, 0) && running(g, 1));
+
+        r.idle(30);
+        r.open("More", 0);
+        r.click_on("Add command here");
+        let ed = r.gui.core.editing.take().unwrap();
+        assert!(ed.is_new);
+        assert_eq!(ed.entry.group, "web");
+
+        r.idle(30);
+        r.open("More", 0);
+        r.click_on("Rename group");
+        assert_eq!(r.gui.core.renaming, Some(("web".to_string(), "web".to_string())));
+        r.stop_all();
+    }
+
+    #[test]
+    fn ungrouped_commands_next_to_groups_get_an_ungrouped_header_without_rename() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "")]);
+        assert_eq!(r.rects("fold").len(), 2);
+        // Header, row, header, row: the third "More" belongs to the ungrouped header.
+        r.open("More", 2);
+        assert!(r.has("Restart all") && !r.has("Rename group"));
+    }
+
+    #[test]
+    fn start_all_and_stop_all_in_the_top_bar() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        r.click_on("Start all commands");
+        wait_for(&mut r, |g| running(g, 0) && running(g, 1));
+        assert!(r.has("Stop all commands") && !r.has("Start all commands"));
+        r.click_on("Stop all commands");
+        wait_for(&mut r, |g| !g.core.any_active());
+        assert!(r.has("Start all commands"));
+    }
+
+    #[test]
+    fn menu_actions_reach_the_core_and_apply_effects() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        menu::push(Action::ThemeLight);
+        r.idle(2);
+        assert_eq!(r.gui.core.config.theme, 1);
+        assert!(!r.ctx.theme.dark);
+        menu::push(Action::ThemeDark);
+        r.idle(2);
+        assert!(r.ctx.theme.dark);
+        menu::push(Action::ThemeSystem);
+        r.gui.sys_dark = false;
+        r.idle(2);
+        assert!(!r.ctx.theme.dark);
+        r.gui.sys_dark = true;
+        r.idle(2);
+        assert!(r.ctx.theme.dark);
+
+        menu::push(Action::About);
+        r.idle(10);
+        assert!(r.gui.core.show_about);
+        r.click_on("Close");
+        assert!(!r.gui.core.show_about);
+
+        menu::push(Action::CliHelp);
+        r.idle(10);
+        assert!(r.gui.core.show_cli);
+        r.key(Key::Escape);
+        r.idle(10);
+        assert!(!r.gui.core.show_cli);
+    }
+
+    #[test]
+    fn delete_dialog_confirms_cancels_and_drops_stale_targets() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        r.gui.core.confirm_delete = Some(1);
+        r.idle(20);
+        assert!(r.has("Cancel") && r.has("Delete"));
+        r.click_on("Cancel");
+        assert_eq!(r.gui.core.confirm_delete, None);
+        assert_eq!(r.gui.core.config.entries.len(), 2);
+
+        r.idle(30);
+        r.gui.core.confirm_delete = Some(1);
+        r.idle(20);
+        r.click_on("Delete");
+        assert_eq!(r.gui.core.config.entries.len(), 1);
+        assert_eq!(r.gui.core.config.entries[0].name, "a");
+        assert_eq!(r.gui.core.confirm_delete, None);
+
+        r.gui.core.confirm_delete = Some(9);
+        r.idle(2);
+        assert_eq!(r.gui.core.confirm_delete, None);
+    }
+
+    #[test]
+    fn quit_dialog_asks_only_while_commands_run() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        // Nothing running: the quit goes straight through.
+        menu::push(Action::Quit);
+        r.idle(3);
+        assert!(r.gui.core.quit_ok && !r.gui.core.confirm_quit);
+        assert!(r.ctx.host_commands.iter().any(|c| matches!(c, HostCommand::Close)));
+        r.ctx.host_commands.clear();
+        r.gui.core.quit_ok = false;
+
+        r.gui.core.act(Act::Start(0));
+        r.gui.core.act(Act::Start(1));
+        wait_for(&mut r, |g| running(g, 0) && running(g, 1));
+        menu::push(Action::Quit);
+        r.idle(20);
+        assert!(r.gui.core.confirm_quit);
+        assert!(r.gui.quit_text.contains("2 running commands") && r.gui.quit_text.contains("•  a"));
+        r.click_on("Cancel");
+        assert!(!r.gui.core.confirm_quit && !r.gui.core.quit_ok);
+        assert!(r.ctx.host_commands.iter().all(|c| !matches!(c, HostCommand::Close)));
+
+        r.idle(30);
+        menu::push(Action::Quit);
+        r.idle(20);
+        r.click_on("Quit");
+        assert!(r.gui.core.quit_ok);
+        assert!(r.ctx.host_commands.iter().any(|c| matches!(c, HostCommand::Close)));
+        r.stop_all();
+    }
+
+    #[test]
+    fn quit_dialog_lists_at_most_six_commands() {
+        let _g = lock();
+        let entries: Vec<Entry> = (0..8).map(|i| sleeper(&format!("c{i}"), "")).collect();
+        let mut r = Rig::new(entries);
+        for i in 0..8 {
+            r.gui.core.act(Act::Start(i));
+        }
+        wait_for(&mut r, |g| (0..8).all(|i| running(g, i)));
+        menu::push(Action::Quit);
+        r.idle(5);
+        assert!(r.gui.quit_text.contains("8 running commands") && r.gui.quit_text.contains("…and 2 more"));
+        r.stop_all();
+    }
+
+    #[test]
+    fn quit_dialog_closes_when_only_vanished_commands_were_holding_it_back() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.confirm_quit = true;
+        r.idle(3);
+        assert!(r.gui.core.quit_ok);
+        assert!(r.ctx.host_commands.iter().any(|c| matches!(c, HostCommand::Close)));
+    }
+
+    #[test]
+    fn closing_the_window_is_refused_while_a_command_runs() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        assert!(r.gui.close_requested(&mut r.ctx));
+        r.gui.core.act(Act::Start(0));
+        wait_for(&mut r, |g| running(g, 0));
+        assert!(!r.gui.close_requested(&mut r.ctx));
+        assert!(r.gui.core.confirm_quit);
+        r.stop_all();
+    }
+
+    #[test]
+    fn editor_saves_a_new_command_and_ignores_save_without_one() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web")]);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        r.click_on("Save");
+        assert!(r.gui.core.editing.is_some(), "an empty command cannot be saved");
+        {
+            let ed = r.gui.core.editing.as_mut().unwrap();
+            ed.entry.command = "echo hi".into();
+            ed.entry.group = "web".into();
+        }
+        r.idle(5);
+        r.click_on("Save");
+        assert!(r.gui.core.editing.is_none());
+        assert_eq!(r.gui.core.config.entries.len(), 2);
+        assert_eq!(r.gui.core.config.entries[1].command, "echo hi");
+        assert_eq!(r.gui.core.selected, Some(1));
+    }
+
+    #[test]
+    fn editor_cancel_and_escape_discard_and_a_second_new_keeps_the_draft() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web")]);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        r.gui.core.editing.as_mut().unwrap().entry.name = "draft".into();
+        menu::push(Action::NewCommand);
+        r.idle(5);
+        assert_eq!(r.gui.core.editing.as_ref().unwrap().entry.name, "draft");
+        r.click_on("Cancel");
+        assert!(r.gui.core.editing.is_none());
+        assert_eq!(r.gui.core.config.entries.len(), 1);
+
+        r.idle(30);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        r.key(Key::Escape);
+        r.idle(20);
+        assert!(r.gui.core.editing.is_none());
+    }
+
+    #[test]
+    fn editor_picks_an_existing_group() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "db")]);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        assert_eq!(r.gui.core.editing.as_ref().unwrap().entry.group, "");
+        r.open("Existing", 0);
+        r.click_on("group db");
+        assert_eq!(r.gui.core.editing.as_ref().unwrap().entry.group, "db");
+    }
+
+    #[test]
+    fn editor_without_groups_has_no_picker() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        assert!(!r.has("Existing"));
+    }
+
+    #[test]
+    fn in_window_view_menu_marks_the_theme_and_switches_it() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.show_menu = true;
+        r.idle(5);
+        r.open("menu View", 0);
+        r.click_on("Theme: Light");
+        assert_eq!(r.gui.core.config.theme, 1);
+        r.idle(30);
+        r.open("menu View", 0);
+        assert!(r.has("Theme: Dark"));
+        r.click_on("Theme: Dark");
+        assert_eq!(r.gui.core.config.theme, 2);
+    }
+
+    #[test]
+    fn buttons_describe_themselves_to_screen_readers_and_take_keyboard_focus() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web")]);
+        r.ctx.set_accessibility(true);
+        r.idle(3);
+        let nodes = r.ctx.access_nodes();
+        assert!(!nodes.is_empty());
+        // Tab moves focus onto a button and Enter presses it.
+        r.key(Key::Tab);
+        r.key(Key::Enter);
+        r.idle(3);
+    }
+
+    #[test]
+    fn cli_dialog_closes_with_its_button() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        menu::push(Action::CliHelp);
+        r.idle(20);
+        r.click_on("Close");
+        assert!(!r.gui.core.show_cli);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blocked_native_quit_opens_the_confirmation() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.act(Act::Start(0));
+        wait_for(&mut r, |g| running(g, 0));
+        crate::macquit::REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.idle(3);
+        assert!(r.gui.core.confirm_quit);
+        assert!(!crate::macquit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst));
+        r.stop_all();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_appearance_is_read_when_following_the_system() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        r.gui.poll_system = true;
+        r.idle(3);
+        assert_eq!(r.gui.sys_dark, crate::macmenu::system_dark());
+    }
+
+    #[test]
+    fn rename_dialog_renames_or_cancels() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "db")]);
+        r.gui.core.renaming = Some(("web".into(), "site".into()));
+        r.idle(20);
+        r.click_on("Rename");
+        assert_eq!(r.gui.core.config.entries[0].group, "site");
+        assert!(r.gui.core.renaming.is_none());
+
+        r.idle(30);
+        r.gui.core.renaming = Some(("db".into(), "x".into()));
+        r.idle(20);
+        r.click_on("Cancel");
+        assert_eq!(r.gui.core.config.entries[1].group, "db");
+        assert!(r.gui.core.renaming.is_none());
+
+        r.idle(30);
+        r.gui.core.renaming = Some(("db".into(), "x".into()));
+        r.idle(20);
+        r.key(Key::Escape);
+        r.idle(20);
+        assert!(r.gui.core.renaming.is_none());
+    }
+
+    #[test]
+    fn notices_toast_once() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        r.gui.core.say("hello");
+        r.idle(2);
+        let first = r.gui.toasted;
+        assert!(first.is_some());
+        r.idle(5);
+        assert_eq!(r.gui.toasted, first);
+    }
+
+    #[test]
+    fn log_pane_shows_output_follows_the_end_and_clears() {
+        let _g = lock();
+        let mut r = Rig::new(vec![ent("a", "seq 1 400; echo oops >&2; printf '\\033[32mgreen\\033[0m\\n'; sleep 30", "")]);
+        r.click_on("Start");
+        wait_for(&mut r, |g| g.core.procs[0].with_logs(|l| l.len()) > 400);
+        r.idle(10);
+        assert!(r.has("Clear output"));
+        assert!(r.gui.follow);
+
+        // Scrolling up leaves the end; scrolling back down follows again.
+        let body = r.rects("Clear output")[0];
+        r.frame(&[Event::PointerMoved(vec2(body.min.x - 300.0, body.max.y + 120.0))]);
+        r.frame(&[Event::Scroll(vec2(0.0, 600.0))]);
+        r.idle(40);
+        assert!(!r.gui.follow);
+        r.frame(&[Event::Scroll(vec2(0.0, -100000.0))]);
+        r.idle(60);
+        assert!(r.gui.follow);
+
+        r.click_on("Clear output");
+        assert_eq!(r.gui.core.procs[0].with_logs(|l| l.len()), 0);
+        r.stop_all();
+    }
+
+    #[test]
+    fn log_pane_handles_a_huge_line_and_every_stream() {
+        let _g = lock();
+        let mut r = Rig::new(vec![ent("a", "head -c 20000 /dev/zero | tr '\\0' x; echo; echo e >&2; sleep 30", "")]);
+        r.click_on("Start");
+        wait_for(&mut r, |g| g.core.procs[0].with_logs(|l| l.len()) >= 3);
+        r.idle(5);
+        r.stop_all();
+    }
+
+    #[test]
+    fn selecting_a_different_command_resumes_following() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        r.gui.follow = false;
+        r.gui.core.selected = Some(1);
+        r.idle(2);
+        assert!(r.gui.follow);
+        r.gui.core.selected = None;
+        r.idle(2);
+        assert_eq!(r.gui.shown, None);
+    }
+
+    #[test]
+    fn in_window_menu_lists_every_menu_and_clicking_an_item_queues_it() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.show_menu = true;
+        r.idle(5);
+        // First menu title sits at the left of the bar.
+        r.open("menu File", 0);
+        assert!(r.has("Import Commands…") && r.has("New Command…"), "{:?}", r.names());
+        // Not "Import Commands…": that opens a native file dialog.
+        r.click_on("New Command…");
+        assert!(r.gui.core.editing.is_some());
+    }
+
+    #[test]
+    fn fit_shortens_with_an_ellipsis_only_when_needed() {
+        let _g = lock();
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.0, &[]);
+        region(&mut ctx, "t", rect(0.0, 0.0, 400.0, 300.0), |ui| {
+            let short = fit(ui, "abc", 14.0, Weight::Regular, false, 300.0);
+            assert_eq!(short.size.x, lay(ui, "abc", 14.0, Weight::Regular, false).size.x);
+            let long = fit(ui, &"w".repeat(200), 14.0, Weight::Regular, false, 100.0);
+            assert!(long.size.x <= 100.0, "{}", long.size.x);
+            let none = fit(ui, "wwww", 14.0, Weight::Regular, false, 1.0);
+            assert!(none.size.x <= 20.0);
+        });
+        ctx.end_frame();
+    }
+
+    #[test]
+    fn every_glyph_and_both_looks_draw() {
+        let _g = lock();
+        let mut ctx = Context::new();
+        for dark in [true, false] {
+            let look = Look::new(dark);
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.0, &[]);
+            region(&mut ctx, "t", rect(0.0, 0.0, 400.0, 300.0), |ui| {
+                for g in [Glyph::Play, Glyph::Stop, Glyph::Restart, Glyph::More, Glyph::Clear, Glyph::Plus] {
+                    draw_glyph(&mut ui.painter(), vec2(20.0, 20.0), 20.0, g, look.text);
+                }
+                for kind in [StatusKind::Idle, StatusKind::Good, StatusKind::Busy, StatusKind::Bad] {
+                    assert_ne!(look.status(kind).a, 0.0);
+                }
+            });
+            ctx.end_frame();
+        }
+    }
+
+    #[test]
+    fn a_failed_start_is_shown_on_the_row() {
+        let _g = lock();
+        let mut r = Rig::new(vec![ent("bad", "exit 3", "")]);
+        r.click_on("Start");
+        wait_for(&mut r, |g| matches!(g.core.procs[0].status(), Status::Exited(Some(3))));
+        r.idle(5);
+        assert!(r.has("Start"));
+    }
+
+    /// Renders the window to a PNG for a look at it: `cargo test shot -- --ignored`.
+    #[test]
+    #[ignore]
+    fn shot() {
+        use rust_glass::headless::Headless;
+        let _g = lock();
+        let dark = std::env::var("SHOT_DARK").map(|v| v != "0").unwrap_or(true);
+        let mut gui = Gui::for_test(cfg(vec![
+            ent("db tunnel", "ssh -N -L 5432:db.internal:5432 bastion", "staging"),
+            ent("redis tunnel", "ssh -N -L 6379:cache.internal:6379 bastion", "staging"),
+            ent("api dev server", "printf '\\033[32mready\\033[0m on :8080\\n'; printf '\\033[31mwarn\\033[0m slow query\\n' >&2; sleep 60", ""),
+            ent("a very long command name that has to be truncated somewhere around here", "echo hello && sleep 5", "prod"),
+        ]));
+        gui.core.config.theme = if dark { 2 } else { 1 };
+        gui.show_menu = std::env::var("SHOT_MENU").is_ok();
+        gui.core.act(Act::Start(2));
+        gui.core.act(Act::Start(0));
+        std::thread::sleep(Duration::from_millis(700));
+        gui.core.selected = Some(2);
+        if let Ok(which) = std::env::var("SHOT_DIALOG") {
+            match which.as_str() {
+                "edit" => gui.core.act(Act::AddTo("staging".into())),
+                "quit" => gui.core.confirm_quit = true,
+                "delete" => gui.core.confirm_delete = Some(1),
+                "cli" => gui.core.show_cli = true,
+                _ => gui.core.show_about = true,
+            }
+        }
+        let mut h = Headless::new(980, 680, 1.0).expect("gpu");
+        gui.setup(&mut h.ctx);
+        h.settle(&mut gui, 2.0);
+        h.step(&mut gui, 1.0 / 60.0, &[Event::PointerMoved(vec2(0.0, 0.0))]);
+        let px = h.pixels();
+        let name = std::env::var("SHOT_NAME").unwrap_or_else(|_| if dark { "dark".into() } else { "light".into() });
+        let file = std::fs::File::create(format!("/tmp/panidock-{name}.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 980, 680);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
+        crate::runner::shutdown(&gui.core.procs);
+    }
+}

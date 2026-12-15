@@ -38,6 +38,24 @@ pub enum GroupAct {
     Restart,
 }
 
+/// What a click in the command list asks for. Front-ends collect these while drawing and hand
+/// them to [`Core::act`] afterwards, so drawing never changes the state it is reading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    Select(usize),
+    Start(usize),
+    Stop(usize),
+    Restart(usize),
+    Edit(usize),
+    Delete(usize),
+    Group(GroupAct, String),
+    /// Collapse or expand a group.
+    Toggle(String),
+    RenameGroup(String),
+    AddTo(String),
+    ExportGroup(String),
+}
+
 /// Coarse state of a command, for choosing a color.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StatusKind {
@@ -195,6 +213,7 @@ impl Core {
         }
     }
 
+    #[cfg(test)]
     pub fn notice_text(&self) -> Option<&str> {
         self.notice.as_ref().map(|(m, _)| m.as_str())
     }
@@ -331,6 +350,38 @@ impl Core {
         };
         self.config.save();
         self.publish_entries();
+    }
+
+    /// Carry out one click from the command list.
+    pub fn act(&mut self, act: Act) {
+        match act {
+            Act::Select(i) if i < self.procs.len() => self.selected = Some(i),
+            Act::Start(i) if i < self.procs.len() => {
+                self.selected = Some(i);
+                self.procs[i].start(&self.config.entries[i]);
+            }
+            Act::Stop(i) if i < self.procs.len() => self.procs[i].stop(),
+            Act::Restart(i) if i < self.procs.len() => {
+                self.selected = Some(i);
+                self.procs[i].restart(&self.config.entries[i]);
+            }
+            Act::Edit(i) if i < self.procs.len() => {
+                self.editing = Some(Editing { entry: self.config.entries[i].clone(), is_new: false });
+            }
+            Act::Delete(i) if i < self.procs.len() => self.confirm_delete = Some(i),
+            Act::Select(_) | Act::Start(_) | Act::Stop(_) | Act::Restart(_) | Act::Edit(_) | Act::Delete(_) => {}
+            Act::Group(a, g) => self.group_apply(&g, a),
+            Act::Toggle(g) => {
+                if !self.collapsed.remove(&g) {
+                    self.collapsed.insert(g);
+                }
+            }
+            Act::RenameGroup(g) => self.renaming = Some((g.clone(), g)),
+            Act::AddTo(g) => {
+                self.editing = Some(Editing { entry: Entry { group: g, ..Default::default() }, is_new: true });
+            }
+            Act::ExportGroup(g) => self.export(Some(&g)),
+        }
     }
 
     /// Carry out a menu or shortcut action; the returned effects are for the front-end.
@@ -1086,5 +1137,175 @@ mod tests {
         assert_eq!(h.app.quit_check(), Err(Effect::Close));
         assert!(!h.app.confirm_quit);
         assert!(h.app.quit_ok);
+    }
+
+    #[test]
+    fn act_select_edit_delete_and_group_clicks_change_only_their_own_state() {
+        let mut app = sample();
+        app.act(Act::Select(2));
+        assert_eq!(app.selected, Some(2));
+
+        app.act(Act::Edit(1));
+        let ed = app.editing.take().unwrap();
+        assert!(!ed.is_new);
+        assert_eq!(ed.entry.name, "b");
+
+        app.act(Act::Delete(3));
+        assert_eq!(app.confirm_delete, Some(3));
+
+        app.act(Act::AddTo("db".into()));
+        let ed = app.editing.take().unwrap();
+        assert!(ed.is_new);
+        assert_eq!(ed.entry.group, "db");
+
+        app.act(Act::RenameGroup("web".into()));
+        assert_eq!(app.renaming, Some(("web".to_string(), "web".to_string())));
+
+        app.act(Act::Toggle("web".into()));
+        assert!(app.collapsed.contains("web"));
+        app.act(Act::Toggle("web".into()));
+        assert!(!app.collapsed.contains("web"));
+    }
+
+    #[test]
+    fn act_with_a_stale_index_is_ignored() {
+        let mut app = sample();
+        for a in [Act::Select(9), Act::Start(9), Act::Stop(9), Act::Restart(9), Act::Edit(9), Act::Delete(9)] {
+            app.act(a);
+        }
+        assert_eq!(app.selected, Some(0));
+        assert!(app.editing.is_none() && app.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn act_start_stop_and_restart_drive_the_process_and_select_it() {
+        let _g = lock();
+        let mut app = app_of(vec![ent("a", "sleep 30", ""), ent("b", "sleep 30", "")]);
+        app.act(Act::Start(1));
+        assert_eq!(app.selected, Some(1));
+        wait_for(&app.procs[1], running);
+        assert!(!app.procs[0].is_active());
+
+        app.act(Act::Select(0));
+        app.act(Act::Restart(1));
+        assert_eq!(app.selected, Some(1));
+        wait_for(&app.procs[1], running);
+
+        app.act(Act::Stop(1));
+        wait_for(&app.procs[1], |s| !matches!(s, Status::Running { .. } | Status::Stopping));
+        runner::shutdown(&app.procs);
+    }
+
+    #[test]
+    fn act_group_applies_to_every_command_in_that_group_only() {
+        let _g = lock();
+        let mut app = sample();
+        app.config.entries[0].command = "sleep 30".into();
+        app.config.entries[1].command = "sleep 30".into();
+        app.act(Act::Group(GroupAct::Start, "web".into()));
+        wait_for(&app.procs[0], running);
+        wait_for(&app.procs[1], running);
+        assert!(!app.procs[2].is_active());
+        app.act(Act::Group(GroupAct::Stop, "web".into()));
+        runner::shutdown(&app.procs);
+    }
+
+    /// Turns the (sandboxed) login entry off when created and when dropped, even on a panic.
+    struct LoginGuard;
+
+    impl LoginGuard {
+        fn new() -> Self {
+            let _ = crate::login::disable();
+            LoginGuard
+        }
+    }
+
+    impl Drop for LoginGuard {
+        fn drop(&mut self) {
+            let _ = crate::login::disable();
+        }
+    }
+
+    fn write_json(dir: &Path, file: &str, json: &str) -> std::path::PathBuf {
+        let path = dir.join(file);
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn toggle_login_flips_the_state_and_says_so() {
+        let _g = lock();
+        let _login = LoginGuard::new();
+        let mut app = app_of(vec![]);
+        assert!(!app.login_enabled);
+
+        app.dispatch(Action::ToggleLogin);
+        assert!(app.login_enabled);
+        assert!(crate::login::is_enabled(), "the (sandboxed) login entry was written");
+        assert_eq!(app.notice.as_ref().unwrap().0, "Panidock will start when you log in");
+
+        app.dispatch(Action::ToggleLogin);
+        assert!(!app.login_enabled);
+        assert!(!crate::login::is_enabled(), "the entry was removed again");
+        assert_eq!(app.notice.as_ref().unwrap().0, "Panidock will no longer start at login");
+    }
+
+    #[test]
+    fn toggle_login_follows_the_real_entry_not_the_cached_flag() {
+        let _g = lock();
+        let _login = LoginGuard::new();
+        let mut app = app_of(vec![]);
+        // The cache says "on" but the entry is gone (removed by `panidock login off`): the toggle
+        // acts on reality and reports it.
+        app.login_enabled = true;
+        app.dispatch(Action::ToggleLogin);
+        assert!(app.login_enabled);
+        assert!(crate::login::is_enabled());
+        assert_eq!(app.notice.as_ref().unwrap().0, "Panidock will start when you log in");
+    }
+
+    #[test]
+    fn import_turns_off_autostart_and_auto_restart_and_says_so() {
+        let dir = temp_dir("import-clear");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(Config::default().with_store(store.clone()));
+        let file = write_json(
+            &dir,
+            "in.json",
+            r#"[{"name":"risky","command":"cmd risky","autostart":true,"auto_restart":true},
+                {"name":"calm","command":"cmd calm"}]"#,
+        );
+        app.import_from(&file);
+        assert_eq!(
+            app.notice.as_ref().unwrap().0,
+            "Imported 2, skipped 0 duplicates; start-on-open and auto-restart are off for 1"
+        );
+        assert!(app.config.entries.iter().all(|e| !e.autostart && !e.auto_restart));
+        assert!(app.procs.iter().all(|p| p.status() == Status::Stopped), "nothing was started");
+        let saved = Config::load_from([store]);
+        assert!(saved.entries.iter().all(|e| !e.autostart && !e.auto_restart), "the saved copy is clean too");
+    }
+
+    #[test]
+    fn import_without_flagged_entries_has_no_autostart_suffix() {
+        let dir = temp_dir("import-nosuffix");
+        let mut app = app_of(vec![]);
+        let file = write_json(&dir, "in.json", r#"[{"name":"a","command":"c1"},{"name":"b","command":"c2"}]"#);
+        app.import_from(&file);
+        let msg = &app.notice.as_ref().unwrap().0;
+        assert_eq!(msg, "Imported 2, skipped 0 duplicates");
+        assert!(!msg.contains("auto-restart"));
+    }
+
+    #[test]
+    fn theme_actions_persist_the_preference_and_ask_for_it_to_be_applied() {
+        let dir = temp_dir("theme");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(Config::default().with_store(store.clone()));
+        for (action, want) in [(Action::ThemeLight, 1u8), (Action::ThemeDark, 2), (Action::ThemeSystem, 0)] {
+            assert_eq!(app.dispatch(action), vec![Effect::ApplyTheme(want)]);
+            assert_eq!(app.config.theme, want);
+            assert_eq!(Config::load_from([store.clone()]).theme, want, "persisted");
+        }
     }
 }

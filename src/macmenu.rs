@@ -4,7 +4,10 @@
 use crate::menu::{Action, Item, MENUS, push};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
 use std::cell::RefCell;
+use std::ffi::{CStr, c_char};
 
 thread_local! {
     /// Theme check items in system/light/dark order, kept to update the check mark.
@@ -204,4 +207,19 @@ pub fn sync_login(enabled: bool) {
             item.set_checked(enabled);
         }
     });
+}
+
+/// Whether the system is set to dark mode. The setting is global, so it is unaffected by the
+/// appearance chosen for this window.
+pub fn system_dark() -> bool {
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"AppleInterfaceStyle".as_ptr()];
+        let value: *mut AnyObject = msg_send![defaults, stringForKey: key];
+        if value.is_null() {
+            return false;
+        }
+        let text: *const c_char = msg_send![value, UTF8String];
+        !text.is_null() && CStr::from_ptr(text).to_bytes() == b"Dark"
+    }
 }
