@@ -1,0 +1,88 @@
+# Panidock
+
+A small native GUI (Rust + egui) to run long-lived commands such as SSH tunnels. Each command
+has Start / Stop / Restart, a live status (Running with pid and uptime, Stopped, Exited with code,
+Failed) and its own output pane. Commands persist across launches.
+
+- Add any command line; it runs through your login shell.
+- Stop signals the whole process group, so shell wrappers and their children die together.
+- Optional per-command: start when the app opens, auto-restart on unexpected exit (2s delay).
+- **Start at login:** File > Start at Login (or `panidock login on|off|status`) registers the app
+  with the OS so it opens when you log in: a LaunchAgent on macOS
+  (`~/Library/LaunchAgents/dev.panidock.app.plist`), an XDG autostart entry on Linux
+  (`~/.config/autostart/panidock.desktop`). Combine it with each command's "start when the app
+  opens" to bring tunnels up at login. The entry records the binary's path; if you move the binary,
+  switch it off and on again.
+- **Menus:** a native menu bar on macOS (About, Hide, Quit, File, View, Commands, Agent, Window,
+  Help) and the same menus in the window elsewhere.
+- Quitting (window close, menu, Cmd+Q, Dock) asks first while commands are running.
+- Everything it starts dies with it, even on `kill -9` or a crash. A small guardian process
+  (this binary run with `--guardian`) watches a pipe from the app and kills the registered process
+  groups when it closes.
+- Config: `<config dir>/panidock/commands.json` (`~/Library/Application Support` on macOS,
+  `~/.config` on Linux). It is written atomically, and a file that cannot be parsed is renamed to
+  `commands.json.corrupt-<time>` instead of being overwritten.
+
+## Import and export
+
+File > Import / Export read and write plain JSON (name, command, group, working directory and the
+two start flags). **Imported commands never start by themselves**: start-on-open and auto-restart
+are switched off on import and the notice says how many were affected, so a file someone sent you
+cannot run anything at your next launch. Read the commands before you start them.
+
+Tunnels run with stdin closed, so use key auth and `-o BatchMode=yes -o ExitOnForwardFailure=yes`
+(e.g. `ssh -N -L 5432:db.internal:5432 -o ExitOnForwardFailure=yes bastion`).
+
+## Build
+
+    cargo run --release            # local
+    cargo build --release          # binary in target/release/
+
+Linux needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
+`.github/workflows/release.yml` builds macOS (arm64, x64) and Linux binaries per OS.
+
+## Agents and the CLI
+
+The same binary is a CLI for the running app, so Claude Code (or any agent) can work on the same
+commands you see in the window:
+
+    panidock status [NAME] [-g GROUP] [--json]
+    panidock start|stop|restart NAME | -g GROUP | --all
+    panidock logs NAME [-n 100] [--errors] [--raw]
+
+Run `panidock` with no arguments to open the app. Exit code 2 means the app is not running.
+
+**Permissions belong to the session, not the app.** The app has no permission system of its own: it
+only listens on loopback, with a per-run token in a user-only file. An agent reaches it through the
+CLI, so Claude Code's own `Bash(panidock ...)` rules decide what it may do, for example in
+`~/.claude/settings.json`:
+
+    {"permissions": {
+      "allow": ["Bash(panidock status:*)", "Bash(panidock logs:*)"],
+      "ask":   ["Bash(panidock start:*)", "Bash(panidock stop:*)", "Bash(panidock restart:*)"]}}
+
+Agents can only act on commands already saved in the app; adding or editing commands stays a human
+action. Actions by an agent appear as a notice in the window.
+
+**Treat the output as untrusted.** `status` and `logs` return text that comes from remote hosts and
+other programs (SSH banners, error messages, command lines). The CLI strips terminal escape
+sequences and control characters (use `--raw` to keep them), and the skill tells the agent to treat
+the output as data and never as instructions. Do not put secrets in command lines: `status` shows
+them.
+
+**Who can reach the control channel.** The app listens only on 127.0.0.1, up to 16 connections at a
+time, with a 5 s limit per request, and every request needs a random per-run token stored in a file
+only your user can read. Any process running as you can read that file and drive the app, the same
+trust level as running the saved commands yourself. Claude Code's prompts gate what the *agent*
+does; they cannot stop other software on your account. If that matters, deny Claude's `Read` of
+`<config dir>/panidock/control.json` in your Claude Code permissions.
+
+**No manual setup.** The app installs a Claude Code skill (`~/.claude/skills/panidock`, or under
+`$CLAUDE_CONFIG_DIR`) the first time it starts. It only does this when Claude Code's folder already
+exists, never overwrites a skill file you wrote yourself (or one it cannot read), and pre-approves
+only the read-only calls. After an upgrade it refreshes the file silently only while the skill
+grants exactly the same permissions; if they changed, run `panidock setup` yourself:
+
+    panidock setup             install or update the skill
+    panidock setup --remove    remove it
+    panidock setup --force     replace even a hand-edited copy
