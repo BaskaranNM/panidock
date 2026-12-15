@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon/panidock-512.png" width="128" alt="Panidock logo"></p>
+
 # Panidock
 
 A small native GUI (Rust + [rust-glass](https://crates.io/crates/rust-glass), drawn in the Liquid Glass style) to run long-lived commands such as SSH tunnels. Each command

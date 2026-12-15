@@ -7,7 +7,10 @@ mod core;
 mod ctl;
 mod guard;
 mod gui;
+mod icon;
 mod login;
+#[cfg(target_os = "macos")]
+mod macicon;
 #[cfg(target_os = "macos")]
 mod macmenu;
 #[cfg(target_os = "macos")]
@@ -33,6 +36,7 @@ fn main() {
         size: (980.0, 680.0),
         min_size: (880.0, 420.0),
         low_power: true,
+        icon: Some(icon::window_icon()),
         ..Default::default()
     };
     let result = rust_glass::run(options, gui::Gui::new());
