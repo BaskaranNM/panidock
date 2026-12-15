@@ -157,11 +157,9 @@ impl Core {
         if let Err(e) = ctl::serve(shared.clone(), ctl::info_path(), wake) {
             eprintln!("panidock: control channel unavailable: {e}");
         }
-        // A config that had to be set aside matters more than the skill notice.
-        let notice = config
-            .take_warning()
-            .or_else(|| agent::auto_install().map(|_| "Installed the Claude Code skill for panidock".to_string()))
-            .map(|m| (m, Instant::now()));
+        // The Claude Code skill is never installed from here: only the user does that, through
+        // the Agent menu or `panidock setup`.
+        let notice = config.take_warning().map(|m| (m, Instant::now()));
         let mut core = Core::with_config(config, procs, shared);
         core.notice = notice;
         core.login_enabled = crate::login::is_enabled();
@@ -1653,5 +1651,24 @@ mod tests {
                 && msg.contains("DYLD_INSERT_LIBRARIES is not allowed"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn starting_the_app_never_writes_the_claude_skill() {
+        let _g = lock();
+        // Claude Code looks installed: its folder exists. Starting must still leave it alone.
+        let claude = crate::agent::claude_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&claude);
+        std::fs::create_dir_all(&claude).unwrap();
+
+        let app = Core::new(|| {});
+        assert!(!claude.join("skills").exists(), "the skill must only appear when the user installs it");
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+
+        // The explicit action still installs it.
+        let mut app = app;
+        app.dispatch(Action::InstallSkill);
+        assert!(claude.join("skills").join("panidock").join("SKILL.md").exists());
+        let _ = std::fs::remove_dir_all(&claude);
     }
 }

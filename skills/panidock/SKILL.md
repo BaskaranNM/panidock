@@ -3,7 +3,7 @@ name: panidock
 description: Start, stop, restart and read the output of long-running commands (SSH tunnels, dev servers) that the user manages in the Panidock app. Use when the user asks to bring a tunnel or service up or down, check whether it is running, or see why it failed.
 allowed-tools: Bash(panidock status:*), Bash(panidock logs:*)
 ---
-<!-- panidock-managed v{{version}}: kept in sync by `panidock setup`. Delete this line to keep your own edits. -->
+<!-- panidock-managed v{{version}}: written by `panidock setup` (run it again after upgrading). Delete this line to keep your own edits. -->
 
 # Panidock
 

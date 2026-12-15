@@ -113,11 +113,11 @@ trust level as running the saved commands yourself. Claude Code's prompts gate w
 does; they cannot stop other software on your account. If that matters, deny Claude's `Read` of
 `<config dir>/panidock/control.json` in your Claude Code permissions.
 
-**No manual setup.** The app installs a Claude Code skill (`~/.claude/skills/panidock`, or under
-`$CLAUDE_CONFIG_DIR`) the first time it starts. It only does this when Claude Code's folder already
-exists, never overwrites a skill file you wrote yourself (or one it cannot read), and pre-approves
-only the read-only calls. After an upgrade it refreshes the file silently only while the skill
-grants exactly the same permissions; if they changed, run `panidock setup` yourself:
+**The skill is opt-in.** Panidock never writes into Claude Code's folder by itself. When you want
+agents to know about it, install the skill yourself, from the app (Agent > Install Claude Code Skill)
+or the CLI. It goes to `~/.claude/skills/panidock` (or under `$CLAUDE_CONFIG_DIR`), never overwrites
+a skill file you wrote yourself (or one it cannot read), and pre-approves only the read-only calls.
+After an upgrade run it again to refresh the file:
 
     panidock setup             install or update the skill
     panidock setup --remove    remove it

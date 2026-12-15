@@ -15,8 +15,6 @@ pub enum Outcome {
     UpToDate(PathBuf),
     /// A skill file we did not write is there; left untouched.
     Kept(PathBuf),
-    /// Claude Code is not set up here and creating its folder was not requested.
-    NoClaude,
 }
 
 pub fn skill_text() -> String {
@@ -54,12 +52,9 @@ fn is_managed(text: &str) -> bool {
     text.lines().any(|l| l.starts_with(MARKER))
 }
 
-/// Write or refresh the skill. `create_dir` lets an explicit `setup` create the Claude folder;
-/// the automatic path passes false so it never creates one for users without Claude Code.
-pub fn install(claude: &Path, create_dir: bool, force: bool) -> io::Result<Outcome> {
-    if !claude.is_dir() && !create_dir {
-        return Ok(Outcome::NoClaude);
-    }
+/// Write or refresh the skill, creating the Claude folder if needed. Only ever called because the
+/// user asked: `panidock setup` or the Agent menu. Nothing installs it by itself.
+pub fn install(claude: &Path, force: bool) -> io::Result<Outcome> {
     let path = skill_path(claude);
     let wanted = skill_text();
     let existing = match std::fs::read_to_string(&path) {
@@ -109,30 +104,6 @@ pub fn remove(claude: &Path, force: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Quiet best-effort install at app start. Returns the outcome only when something changed.
-pub fn auto_install() -> Option<Outcome> {
-    auto_install_in(&claude_dir()?)
-}
-
-fn allowed_tools(text: &str) -> Option<&str> {
-    text.lines().find(|l| l.starts_with("allowed-tools:"))
-}
-
-fn auto_install_in(claude: &Path) -> Option<Outcome> {
-    // A file we wrote earlier is refreshed silently only while it grants exactly the same
-    // permissions; an update that changes them needs a deliberate `panidock setup`.
-    if let Ok(cur) = std::fs::read_to_string(skill_path(claude))
-        && is_managed(&cur)
-        && allowed_tools(&cur) != allowed_tools(&skill_text())
-    {
-        return None;
-    }
-    match install(claude, false, false) {
-        Ok(o @ (Outcome::Installed(_) | Outcome::Updated(_))) => Some(o),
-        _ => None,
-    }
-}
-
 /// `panidock setup [--force] [--remove]`
 pub fn cli_setup(args: &[String]) -> Result<(), (i32, String)> {
     let (mut force, mut remove_it) = (false, false);
@@ -154,14 +125,13 @@ pub fn cli_setup(args: &[String]) -> Result<(), (i32, String)> {
         println!("{msg}");
         return Ok(());
     }
-    match install(&claude, true, force).map_err(io_err)? {
+    match install(&claude, force).map_err(io_err)? {
         Outcome::Installed(p) => println!("Installed the Claude Code skill: {}", p.display()),
         Outcome::Updated(p) => println!("Updated the Claude Code skill: {}", p.display()),
         Outcome::UpToDate(p) => println!("Claude Code skill is already up to date: {}", p.display()),
         Outcome::Kept(p) => {
             println!("{} exists and was not written by panidock; left as is (use --force to replace).", p.display())
         }
-        Outcome::NoClaude => unreachable!("setup always creates the folder"),
     }
     Ok(())
 }
@@ -175,14 +145,13 @@ pub fn setup_message(claude: &Path, remove_it: bool) -> String {
             Err(e) => format!("Skill removal failed: {e}"),
         };
     }
-    match install(claude, true, false) {
+    match install(claude, false) {
         Ok(Outcome::Installed(_)) => "Claude Code skill installed".into(),
         Ok(Outcome::Updated(_)) => "Claude Code skill updated".into(),
         Ok(Outcome::UpToDate(_)) => "Claude Code skill is already up to date".into(),
         Ok(Outcome::Kept(_)) => {
             "A skill you edited is already there; left unchanged (panidock setup --force replaces it)".into()
         }
-        Ok(Outcome::NoClaude) => "Claude Code folder not found".into(),
         Err(e) => format!("Skill install failed: {e}"),
     }
 }
@@ -274,31 +243,21 @@ mod tests {
     }
 
     #[test]
-    fn install_without_claude_folder_is_noclaude() {
-        let d = temp_dir("agent-noclaude");
-        let missing = d.join("nope");
-        assert_eq!(install(&missing, false, false).unwrap(), Outcome::NoClaude);
-        assert_eq!(install(&missing, false, true).unwrap(), Outcome::NoClaude);
-        assert!(!missing.exists());
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
     fn install_creates_folder_when_asked_then_is_up_to_date() {
         let d = temp_dir("agent-create");
         let claude = d.join("claude");
         let p = skill_path(&claude);
-        assert_eq!(install(&claude, true, false).unwrap(), Outcome::Installed(p.clone()));
+        assert_eq!(install(&claude, false).unwrap(), Outcome::Installed(p.clone()));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), skill_text());
-        assert_eq!(install(&claude, true, false).unwrap(), Outcome::UpToDate(p.clone()));
-        assert_eq!(install(&claude, false, false).unwrap(), Outcome::UpToDate(p));
+        assert_eq!(install(&claude, false).unwrap(), Outcome::UpToDate(p.clone()));
+        assert_eq!(install(&claude, false).unwrap(), Outcome::UpToDate(p));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn install_into_existing_folder_without_create_dir() {
         let d = temp_dir("agent-existing");
-        assert_eq!(install(&d, false, false).unwrap(), Outcome::Installed(skill_path(&d)));
+        assert_eq!(install(&d, false).unwrap(), Outcome::Installed(skill_path(&d)));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -306,7 +265,7 @@ mod tests {
     fn install_updates_older_managed_file() {
         let d = temp_dir("agent-update");
         let p = write_skill(&d, &old_managed());
-        assert_eq!(install(&d, false, false).unwrap(), Outcome::Updated(p.clone()));
+        assert_eq!(install(&d, false).unwrap(), Outcome::Updated(p.clone()));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), skill_text());
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -315,10 +274,10 @@ mod tests {
     fn install_keeps_hand_written_file_unless_forced() {
         let d = temp_dir("agent-kept");
         let p = write_skill(&d, "my own skill\n");
-        assert_eq!(install(&d, false, false).unwrap(), Outcome::Kept(p.clone()));
+        assert_eq!(install(&d, false).unwrap(), Outcome::Kept(p.clone()));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "my own skill\n");
-        assert_eq!(install(&d, true, false).unwrap(), Outcome::Kept(p.clone()));
-        assert_eq!(install(&d, false, true).unwrap(), Outcome::Updated(p.clone()));
+        assert_eq!(install(&d, false).unwrap(), Outcome::Kept(p.clone()));
+        assert_eq!(install(&d, true).unwrap(), Outcome::Updated(p.clone()));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), skill_text());
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -328,7 +287,7 @@ mod tests {
         let d = temp_dir("agent-ioerr");
         let file = d.join("claude-is-a-file");
         std::fs::write(&file, "x").unwrap();
-        assert!(install(&file, true, false).is_err());
+        assert!(install(&file, false).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -382,36 +341,6 @@ mod tests {
             assert!(msg.starts_with("Skill removal failed: "), "{msg}");
         }
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn auto_install_only_reports_changes() {
-        let _g = lock();
-        let d = reset_default();
-        assert!(auto_install().is_none(), "no Claude folder: nothing created");
-        assert!(!d.exists());
-
-        std::fs::create_dir_all(&d).unwrap();
-        assert_eq!(auto_install(), Some(Outcome::Installed(skill_path(&d))));
-        assert!(auto_install().is_none(), "up to date");
-
-        // An older copy that grants the same tools is refreshed silently...
-        std::fs::write(skill_path(&d), skill_text().replace("Panidock", "Old name")).unwrap();
-        assert_eq!(auto_install(), Some(Outcome::Updated(skill_path(&d))));
-        // ...one that grants different tools waits for an explicit `panidock setup`.
-        std::fs::write(skill_path(&d), old_managed()).unwrap();
-        assert!(auto_install().is_none());
-        assert_eq!(std::fs::read_to_string(skill_path(&d)).unwrap(), old_managed());
-
-        std::fs::write(skill_path(&d), "hand written").unwrap();
-        assert!(auto_install().is_none(), "kept file is not a change");
-        assert_eq!(std::fs::read_to_string(skill_path(&d)).unwrap(), "hand written");
-
-        // An I/O failure is swallowed.
-        std::fs::remove_dir_all(&d).unwrap();
-        std::fs::write(&d, "a file where the folder should be").unwrap();
-        assert!(auto_install().is_none());
-        reset_default();
     }
 
     #[test]
@@ -492,41 +421,15 @@ mod tests {
         let path = skill_path(&dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap(); // not valid UTF-8
-        assert_eq!(install(&dir, true, false).unwrap(), Outcome::Kept(path.clone()));
+        assert_eq!(install(&dir, false).unwrap(), Outcome::Kept(path.clone()));
         assert_eq!(std::fs::read(&path).unwrap(), vec![0xff, 0xfe, 0xfd], "left exactly as it was");
         assert!(!remove(&dir, false).unwrap(), "not ours, so not removed");
         assert!(path.exists());
         // An explicit --force replaces / removes it.
-        assert!(matches!(install(&dir, true, true).unwrap(), Outcome::Updated(_)));
+        assert!(matches!(install(&dir, true).unwrap(), Outcome::Updated(_)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), skill_text());
         std::fs::write(&path, [0xff]).unwrap();
         assert!(remove(&dir, true).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn auto_install_never_changes_what_the_skill_pre_approves() {
-        let dir = crate::testutil::temp_dir("agent-widen");
-        let path = skill_path(&dir);
-        // Fresh install happens.
-        assert!(matches!(auto_install_in(&dir), Some(Outcome::Installed(_))));
-        assert_eq!(auto_install_in(&dir), None, "already current");
-        // An older managed copy with the same permissions is refreshed.
-        let current = skill_text();
-        std::fs::write(&path, current.replace("Panidock", "Old name")).unwrap();
-        assert!(matches!(auto_install_in(&dir), Some(Outcome::Updated(_))));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
-        // A managed copy that grants different tools is left for an explicit `setup`.
-        let narrower = current.replace(
-            "allowed-tools: Bash(panidock status:*), Bash(panidock logs:*)",
-            "allowed-tools: Bash(panidock status:*)",
-        );
-        assert_ne!(narrower, current);
-        std::fs::write(&path, &narrower).unwrap();
-        assert_eq!(auto_install_in(&dir), None);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), narrower, "untouched");
-        // The explicit command still updates it.
-        assert!(matches!(install(&dir, true, false).unwrap(), Outcome::Updated(_)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
