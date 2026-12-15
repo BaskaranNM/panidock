@@ -16,6 +16,7 @@ fn live_pids() -> MutexGuard<'static, Vec<u32>> {
 }
 
 /// True while any started command is still alive.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn has_live() -> bool {
     if !live_pids().is_empty() {
         return true;

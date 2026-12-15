@@ -233,7 +233,10 @@ fn record_with(_: impl FnOnce() -> String, _: Rect) {}
 /// A clickable area that works from the keyboard and for screen readers too.
 fn press_area(ui: &mut Ui, id: Id, rect: Rect, label: &str) -> Response {
     let r = ui.interact(id, rect, Sense::Click);
-    ui.ctx.focusable(r.id);
+    // Behind a dialog nothing may take focus, or Enter would press it.
+    if ui.enabled {
+        ui.ctx.focusable(r.id);
+    }
     if r.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
@@ -294,6 +297,11 @@ fn text_button(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, g
     clicked
 }
 
+/// A command on one line, for the card: line breaks and runs of spaces become single spaces.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A library button for dialogs; recorded for the tests.
 fn dialog_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
     let mut b = Button::new(label).width(96.0);
@@ -346,8 +354,8 @@ fn more_menu(ui: &mut Ui, look: &Look, id: impl std::hash::Hash, rect: Rect, wid
     let key = ui.make_id(id);
     let r = press_area(ui, key, rect, "More");
     record("More", rect);
-    if r.clicked && !ui.ctx.popup_open(key) {
-        ui.ctx.set_popup(key, true);
+    if r.clicked {
+        ui.ctx.toggle_popup(key);
     }
     let fg = paint_button(ui, look, &r, Tone::Plain);
     draw_glyph(&mut ui.painter(), rect.center(), rect.height() * 0.6, Glyph::More, fg);
@@ -389,6 +397,7 @@ pub struct Gui {
     core: Core,
     sys_dark: bool,
     /// Whether to ask the OS for light or dark each frame (off in tests, which set `sys_dark`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     poll_system: bool,
     /// The log pane follows new output until the user scrolls up.
     follow: bool,
@@ -429,6 +438,12 @@ impl Gui {
     #[cfg(test)]
     pub(crate) fn for_test(config: crate::model::Config) -> Self {
         Gui::with_core(Core::for_test(config))
+    }
+
+    /// A dialog is up, so the window behind it must not react to mouse or keyboard.
+    fn modal_open(&self) -> bool {
+        let c = &self.core;
+        c.editing.is_some() || c.renaming.is_some() || c.confirm_delete.is_some() || c.confirm_quit || c.show_about || c.show_cli
     }
 
     fn dark(&self) -> bool {
@@ -492,12 +507,13 @@ impl Gui {
 
         let screen = ctx.screen;
         let width = screen.width() - 2.0 * MARGIN;
+        let modal = self.modal_open();
         let mut y = MARGIN;
         if self.show_menu {
-            self.menu_bar(ctx, rect(MARGIN, y, width, MENU_H));
+            self.menu_bar(ctx, rect(MARGIN, y, width, MENU_H), modal);
             y += MENU_H + GAP;
         }
-        self.top_bar(ctx, &look, rect(MARGIN, y, width, BAR_H));
+        self.top_bar(ctx, &look, rect(MARGIN, y, width, BAR_H), modal);
         y += BAR_H + GAP + 4.0;
 
         let log_h = (screen.height() * 0.32).clamp(150.0, 300.0);
@@ -505,11 +521,14 @@ impl Gui {
         let list = rect(MARGIN, y, width, (log_top - GAP - y).max(60.0));
         let logs = rect(MARGIN, log_top, width, (screen.height() - MARGIN - log_top).max(80.0));
 
-        let acts = region(ctx, "list", list, |ui| draw_list(ui, &look, &self.core));
+        let acts = region(ctx, "list", list, |ui| {
+            ui.enabled = !modal;
+            draw_list(ui, &look, &self.core)
+        });
         for act in acts {
             self.core.act(act);
         }
-        self.log_pane(ctx, &look, logs);
+        self.log_pane(ctx, &look, logs, modal);
 
         self.dialogs(ctx, &look);
     }
@@ -523,8 +542,9 @@ impl Gui {
     }
 
     /// In-window menu bar for platforms without a global one.
-    fn menu_bar(&self, ctx: &mut Context, area: Rect) {
+    fn menu_bar(&self, ctx: &mut Context, area: Rect, modal: bool) {
         Panel::new("menubar", area).corner(Corner::Capsule).padding(0.0).show(ctx, |ui| {
+            ui.enabled = !modal;
             let mut x = area.min.x + 12.0;
             for (title, items) in menu::MENUS {
                 let mut close = false;
@@ -560,13 +580,14 @@ impl Gui {
         });
     }
 
-    fn top_bar(&mut self, ctx: &mut Context, look: &Look, area: Rect) {
+    fn top_bar(&mut self, ctx: &mut Context, look: &Look, area: Rect, modal: bool) {
         let procs = &self.core.procs;
         let running = procs.iter().filter(|p| matches!(p.status(), Status::Running { .. })).count();
         let total = procs.len();
         let all_active = total > 0 && procs.iter().all(Proc::is_active);
         let mut acts: Vec<Action> = Vec::new();
         Panel::new("top", area).corner(Corner::Radius(24.0)).padding(0.0).show(ctx, |ui| {
+            ui.enabled = !modal;
             let cy = area.center().y;
             let w = put_mid(ui, area.min.x + 22.0, cy, "Panidock", 20.0, Weight::Bold, look.blue);
             let color = if running > 0 { look.green } else { look.faint };
@@ -591,7 +612,7 @@ impl Gui {
         }
     }
 
-    fn log_pane(&mut self, ctx: &mut Context, look: &Look, area: Rect) {
+    fn log_pane(&mut self, ctx: &mut Context, look: &Look, area: Rect, modal: bool) {
         let selected = self.core.selected.filter(|&i| i < self.core.procs.len());
         if selected != self.shown {
             self.shown = selected;
@@ -601,6 +622,7 @@ impl Gui {
         let follow = &mut self.follow;
         let seen = &mut self.log_seen;
         region(ctx, "logs", area, |ui| {
+            ui.enabled = !modal;
             ui.painter().fill(area, Corner::Radius(22.0), look.log_bg);
             ui.painter().stroke(area, Corner::Radius(22.0), 1.0, look.line);
             let Some(idx) = selected else {
@@ -629,10 +651,15 @@ impl Gui {
     }
 
     fn dialogs(&mut self, ctx: &mut Context, look: &Look) {
+        // The quit question outranks the rest: while it is up the others are not drawn, so Escape
+        // and typing reach it alone and a half-typed draft is kept for afterwards.
+        self.quit_dialog(ctx);
+        if self.core.confirm_quit {
+            return;
+        }
         self.edit_dialog(ctx, look);
         self.rename_dialog(ctx);
         self.delete_dialog(ctx);
-        self.quit_dialog(ctx);
         self.about_dialog(ctx);
         self.cli_dialog(ctx);
     }
@@ -958,11 +985,13 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
     let active = proc.is_active();
     let selected = core.selected == Some(i);
     let cy = r.center().y;
-    let key = ("row", e.id, i);
+    let key = ("row", e.id);
 
     // The card goes first so its buttons, added after, win the clicks over it.
-    let card = ui.interact(ui.make_id((key, "card")), r, Sense::Click);
+    let card_id = ui.make_id((key, "card"));
+    let card = press_area(ui, card_id, r, &format!("{}, {}", e.name, label));
     record_with(|| format!("row {i}"), r);
+    ui.focus_ring(card.id, r, Corner::Radius(18.0));
     let fill = if selected || card.hovered { look.card_sel } else { look.card };
     {
         let mut p = ui.painter();
@@ -1015,14 +1044,14 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
     let pill_w = label.size.x + 18.0;
     ui.painter().fill(rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - 10.0, pill_w, 20.0), Corner::Capsule, color.alpha(0.18));
     put(ui, vec2(pill_x + 9.0, r.min.y + 12.0 + name.size.y * 0.5 - label.size.y * 0.5), &label, color);
-    let command = fit(ui, &e.command, 12.0, Weight::Regular, true, text_w);
+    let command = fit(ui, &one_line(&e.command), 12.0, Weight::Regular, true, text_w);
     put(ui, vec2(r.min.x + 26.0, r.max.y - 12.0 - command.size.y), &command, look.faint);
 }
 
 /// The log of one command, one row per line, newest at the bottom.
 fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool, seen: &mut usize) {
     let total = proc.with_logs(|l| l.len());
-    let longest = proc.with_logs(|l| l.iter().map(|x| x.text.chars().count().min(MAX_SHOWN)).max().unwrap_or(0));
+    let longest = proc.with_logs(|l| l.iter().map(|x| x.text.len().min(MAX_SHOWN)).max().unwrap_or(0));
     let advance = lay(ui, "MMMMMMMMMM", LOG_FONT, Weight::Regular, true).size.x / 10.0;
     let content_w = (TAG_W + longest as f32 * advance + 24.0).clamp(body.width(), 60_000.0);
     let max_y = (total as f32 * LOG_ROW_H - body.height()).max(0.0);
@@ -1036,6 +1065,11 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
 
     ui.in_rect("logbody", body, |ui| {
         ui.spacing = 0.0;
+        // Scrolling up leaves the end at once, even in a frame that is laid out twice.
+        let wheel = ui.ctx.input.scroll;
+        if wheel.y > 0.0 && ui.ctx.input.pointer.is_some_and(|p| body.contains(p)) {
+            *follow = false;
+        }
         if *follow {
             let off = scroll_offset(ui, "logs");
             set_scroll_offset(ui, "logs", vec2(off.x, max_y));
@@ -1070,7 +1104,7 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
         });
         // Scrolled up: stop following. Back at the bottom: follow again.
         if !(grew && *follow) {
-            *follow = scroll_offset(ui, "logs").y >= max_y - 4.0;
+            *follow = scroll_offset(ui, "logs").y >= max_y - 2.0 * LOG_ROW_H;
         }
     });
 }
@@ -1558,6 +1592,101 @@ mod tests {
         r.key(Key::Tab);
         r.key(Key::Enter);
         r.idle(3);
+    }
+
+    #[test]
+    fn keyboard_cannot_press_widgets_behind_a_dialog() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", ""), sleeper("b", "")]);
+        r.gui.core.act(Act::Start(0));
+        wait_for(&mut r, |g| running(g, 0));
+        menu::push(Action::Quit);
+        r.idle(20);
+        assert!(r.gui.core.confirm_quit);
+        for _ in 0..3 {
+            r.key(Key::Tab);
+        }
+        r.key(Key::Enter);
+        r.key(Key::Space);
+        // Nothing behind the dialog ran: still one running command, no editor, no delete question.
+        assert!(running(&r.gui, 0) && !r.gui.core.procs[1].is_active());
+        assert!(r.gui.core.editing.is_none() && r.gui.core.confirm_delete.is_none());
+        r.stop_all();
+    }
+
+    #[test]
+    fn mouse_clicks_behind_a_dialog_do_nothing() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.confirm_delete = Some(0);
+        r.idle(20);
+        // The dialog is up; the row's Start button lies behind its dim layer.
+        let start = r.rects("Start");
+        if let Some(rect) = start.first() {
+            r.click(rect.center());
+        }
+        assert!(!r.gui.core.procs[0].is_active());
+    }
+
+    #[test]
+    fn escape_closes_the_quit_question_and_keeps_a_half_typed_draft() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.act(Act::Start(0));
+        wait_for(&mut r, |g| running(g, 0));
+        menu::push(Action::NewCommand);
+        r.idle(20);
+        r.gui.core.editing.as_mut().unwrap().entry.name = "draft".into();
+        menu::push(Action::Quit);
+        r.idle(20);
+        assert!(r.gui.core.confirm_quit);
+        r.key(Key::Escape);
+        r.idle(10);
+        assert!(!r.gui.core.confirm_quit, "Escape answers the topmost question");
+        assert_eq!(r.gui.core.editing.as_ref().map(|e| e.entry.name.as_str()), Some("draft"));
+        r.stop_all();
+    }
+
+    #[test]
+    fn a_multi_line_command_is_shown_on_one_line() {
+        assert_eq!(one_line("echo a\n   echo  b\t&& c"), "echo a echo b && c");
+        assert_eq!(one_line(""), "");
+        let _g = lock();
+        let mut r = Rig::new(vec![ent("multi", "line one\nline two\nline three", "")]);
+        assert!(r.has("row 0"));
+        r.idle(2);
+    }
+
+    #[test]
+    fn scrolling_up_in_a_log_that_keeps_growing_stays_put() {
+        let _g = lock();
+        let mut r = Rig::new(vec![ent("chatty", "while :; do echo line; sleep 0.01; done", "")]);
+        r.click_on("Start");
+        wait_for(&mut r, |g| g.core.procs[0].with_logs(|l| l.len()) > 150);
+        r.idle(5);
+        assert!(r.gui.follow);
+        let over_logs = vec2(400.0, 600.0);
+        r.frame(&[Event::PointerMoved(over_logs)]);
+        // Lines arrive between frames, so the frame that carries the wheel also grows the log.
+        std::thread::sleep(Duration::from_millis(40));
+        r.frame(&[Event::Scroll(vec2(0.0, 400.0))]);
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(15));
+            r.idle(1);
+        }
+        assert!(!r.gui.follow, "new lines must not drag the view back to the end");
+        r.stop_all();
+    }
+
+    #[test]
+    fn the_more_button_closes_its_own_menu_when_clicked_again() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.open("More", 0);
+        assert!(r.has("Edit"));
+        r.click_on("More");
+        r.idle(40);
+        assert!(!r.has("Edit"));
     }
 
     #[test]

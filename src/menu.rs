@@ -62,6 +62,7 @@ pub const MENUS: &[(&str, &[Item])] = &[
 ];
 
 impl Action {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn id(self) -> &'static str {
         match self {
             NewCommand => "new",
@@ -82,6 +83,7 @@ impl Action {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn from_id(id: &str) -> Option<Action> {
         MENUS.iter().flat_map(|(_, items)| items.iter()).find_map(|i| match i {
             Item::Act(a, _) if a.id() == id => Some(*a),
