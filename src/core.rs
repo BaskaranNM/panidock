@@ -4,7 +4,7 @@
 use crate::agent;
 use crate::ctl;
 use crate::menu::Action;
-use crate::model::{Config, Entry, env_text, parse_env};
+use crate::model::{Appearance, Config, Entry, env_text, parse_env};
 use crate::runner::{Proc, Status};
 use std::collections::HashSet;
 use std::path::Path;
@@ -136,6 +136,7 @@ pub struct Core {
     pub confirm_quit: bool,
     pub show_about: bool,
     pub show_cli: bool,
+    pub show_settings: bool,
     /// Set once the user confirmed, so the follow-up close request goes through.
     pub quit_ok: bool,
     /// Whether the OS login entry exists (cached; checked at start and on every toggle).
@@ -182,6 +183,7 @@ impl Core {
             confirm_quit: false,
             show_about: false,
             show_cli: false,
+            show_settings: false,
             quit_ok: false,
             config,
             procs,
@@ -404,6 +406,18 @@ impl Core {
         self.publish_entries();
     }
 
+    /// Keep the appearance the settings dialog changed: put it in range and write it down.
+    pub fn appearance_changed(&mut self) {
+        self.config.appearance = std::mem::take(&mut self.config.appearance).sanitized();
+        self.config.save();
+    }
+
+    /// Back to the default look (the light/dark choice is kept).
+    pub fn reset_appearance(&mut self) {
+        self.config.appearance = Appearance::default();
+        self.config.save();
+    }
+
     /// Open the environment dialog with the current variables of `scope`.
     pub fn open_env(&mut self, scope: EnvScope) {
         let current = match &scope {
@@ -481,6 +495,7 @@ impl Core {
             Action::NewCommand if self.editing.is_none() => self.editing = Some(Editing::new(Entry::default(), true)),
             Action::EditEnv if self.env_edit.is_none() => self.open_env(EnvScope::All),
             Action::EditEnv => {}
+            Action::Settings => self.show_settings = true,
             Action::NewCommand => {}
             Action::ToggleLogin => {
                 let (enabled, msg) = crate::login::toggle();
@@ -1670,5 +1685,30 @@ mod tests {
         app.dispatch(Action::InstallSkill);
         assert!(claude.join("skills").join("panidock").join("SKILL.md").exists());
         let _ = std::fs::remove_dir_all(&claude);
+    }
+
+    #[test]
+    fn settings_open_from_the_menu_and_the_appearance_is_kept_in_range() {
+        let dir = temp_dir("appearance-core");
+        let store = dir.join("c.json");
+        let mut app = Core::for_test(Config::default().with_store(store.clone()));
+        assert!(!app.show_settings);
+        app.dispatch(Action::Settings);
+        assert!(app.show_settings);
+
+        // Whatever the dialog set is repaired and written down.
+        app.config.appearance.text = 9.0;
+        app.config.appearance.theme = "nope".into();
+        app.appearance_changed();
+        assert_eq!(app.config.appearance.theme, "aurora");
+        assert_eq!(app.config.appearance.text, crate::model::MAX_TEXT);
+        assert_eq!(Config::load_from([store.clone()]).appearance.text, crate::model::MAX_TEXT);
+
+        app.config.theme = 2;
+        app.config.appearance.accent = Some(0x123456);
+        app.reset_appearance();
+        assert_eq!(app.config.appearance, Appearance::default());
+        assert_eq!(app.config.theme, 2, "light/dark is separate and kept");
+        assert_eq!(Config::load_from([store]).appearance, Appearance::default());
     }
 }

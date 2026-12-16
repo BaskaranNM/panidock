@@ -7,7 +7,6 @@ use std::ffi::c_void;
 
 const PNG: &[u8] = include_bytes!("../assets/icon/panidock-512.png");
 
-#[allow(dead_code)]
 pub fn set_dock_icon() {
     unsafe {
         let data: *mut AnyObject =

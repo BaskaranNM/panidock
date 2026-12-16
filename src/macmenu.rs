@@ -21,6 +21,7 @@ fn accelerator(a: Action) -> Option<Accelerator> {
         Action::NewCommand => Some(Accelerator::new(cmd, Code::KeyN)),
         Action::Import => Some(Accelerator::new(cmd, Code::KeyO)),
         Action::ExportAll => Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, Code::KeyE)),
+        Action::Settings => Some(Accelerator::new(cmd, Code::Comma)),
         Action::Quit => Some(Accelerator::new(cmd, Code::KeyQ)),
         _ => None,
     }
@@ -198,9 +199,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_shortcut_actions_have_an_accelerator() {
+    fn only_the_five_shortcut_actions_have_an_accelerator() {
         use crate::menu::{Item, MENUS};
-        let with = [Action::NewCommand, Action::Import, Action::ExportAll, Action::Quit];
+        let with = [Action::NewCommand, Action::Import, Action::ExportAll, Action::Settings, Action::Quit];
         for (_, items) in MENUS {
             for item in *items {
                 if let Item::Act(a, label) = item {

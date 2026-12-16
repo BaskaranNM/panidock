@@ -2,9 +2,11 @@
 //! `Core`; this file only draws it and turns clicks into `Act`s and `Action`s.
 
 use crate::ansi;
-use crate::core::{Act, Core, Effect, EnvScope, GroupAct, StatusKind, status_label};
+use crate::core::{Act, Core, Effect, EnvScope, GroupAct, status_label};
 use crate::ctl;
+use crate::look::{ACCENTS, Look, THEMES, on_color, theme_label};
 use crate::menu::{self, Action, Item};
+use crate::model::{self, MAX_TEXT, MIN_SOLID, MIN_TEXT};
 use crate::runner::{Proc, Status, Stream};
 use rust_glass::accessibility::Role;
 use rust_glass::context::{Cursor, HostCommand};
@@ -17,13 +19,13 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const LOG_FONT: f32 = 12.5;
-const LOG_ROW_H: f32 = 17.0;
+const LOG_FONT: f32 = 13.0;
+const LOG_ROW_H: f32 = 19.0;
 const TAG_W: f32 = 38.0;
 /// Longest stretch of one log line that is laid out; the rest is cut so a megabyte of base64
 /// cannot stall a frame.
 const MAX_SHOWN: usize = 4096;
-const ROW_H: f32 = 66.0;
+const ROW_H: f32 = 72.0;
 const HEAD_H: f32 = 40.0;
 const GAP: f32 = 8.0;
 const MARGIN: f32 = 14.0;
@@ -39,73 +41,6 @@ pub fn wake() {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Look {
-    dark: bool,
-    text: Color,
-    sub: Color,
-    faint: Color,
-    card: Color,
-    card_sel: Color,
-    line: Color,
-    button: Color,
-    blue: Color,
-    green: Color,
-    red: Color,
-    amber: Color,
-    on_accent: Color,
-    log_bg: Color,
-}
-
-impl Look {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Look {
-                dark,
-                text: Color::hex(0xF2F2F7),
-                sub: Color::hex(0xC7C7D1),
-                faint: Color::hex(0x9A9AA8),
-                card: Color::white(0.07),
-                card_sel: Color::white(0.13),
-                line: Color::white(0.12),
-                button: Color::white(0.16),
-                blue: Color::hex(0x0A84FF),
-                green: Color::hex(0x30D158),
-                red: Color::hex(0xFF453A),
-                amber: Color::hex(0xFF9F0A),
-                on_accent: Color::WHITE,
-                log_bg: Color::black(0.42),
-            }
-        } else {
-            Look {
-                dark,
-                text: Color::hex(0x1C1C1E),
-                sub: Color::hex(0x48484A),
-                faint: Color::hex(0x6E6E78),
-                card: Color::white(0.62),
-                card_sel: Color::white(0.88),
-                line: Color::black(0.09),
-                button: Color::black(0.07),
-                blue: Color::hex(0x007AFF),
-                green: Color::hex(0x28A745),
-                red: Color::hex(0xE5352B),
-                amber: Color::hex(0xD97706),
-                on_accent: Color::WHITE,
-                log_bg: Color::white(0.72),
-            }
-        }
-    }
-
-    fn status(&self, kind: StatusKind) -> Color {
-        match kind {
-            StatusKind::Idle => self.faint,
-            StatusKind::Good => self.green,
-            StatusKind::Busy => self.amber,
-            StatusKind::Bad => self.red,
-        }
-    }
-}
-
 /// Icons the glass set does not have are drawn here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Glyph {
@@ -115,6 +50,7 @@ enum Glyph {
     More,
     Clear,
     Plus,
+    Gear,
 }
 
 fn draw_glyph(p: &mut Painter, c: Vec2, size: f32, glyph: Glyph, color: Color) {
@@ -122,6 +58,7 @@ fn draw_glyph(p: &mut Painter, c: Vec2, size: f32, glyph: Glyph, color: Color) {
         Glyph::Play => p.icon(c, size, Icon::Play, color),
         Glyph::More => p.icon(c, size, Icon::Ellipsis, color),
         Glyph::Plus => p.icon(c, size, Icon::Plus, color),
+        Glyph::Gear => p.icon(c, size, Icon::Gear, color),
         Glyph::Stop => {
             let s = size * 0.46;
             p.fill(Rect::from_center_size(c, Vec2::splat(s)), s * 0.22, color);
@@ -158,6 +95,8 @@ enum Tone {
 }
 
 fn lay(ui: &mut Ui, text: &str, size: f32, weight: Weight, mono: bool) -> Rc<TextLayout> {
+    // All text scales with the setting, which lives in the theme's body size (14 is 100%).
+    let size = size * ui.ctx.theme.body_size / 14.0;
     let mut style = TextStyle::new(size).weight(weight);
     if mono {
         style = style.mono();
@@ -197,13 +136,13 @@ fn put_mid(ui: &mut Ui, x: f32, cy: f32, text: &str, size: f32, weight: Weight, 
     l.size.x
 }
 
-/// A small rounded status label; returns its width.
-fn pill(ui: &mut Ui, x: f32, cy: f32, text: &str, color: Color) -> f32 {
-    let l = lay(ui, text, 11.5, Weight::Semibold, false);
-    let w = l.size.x + 18.0;
-    let r = Rect::from_min_size(vec2(x, cy - 10.0), vec2(w, 20.0));
-    ui.painter().fill(r, Corner::Capsule, color.alpha(0.18));
-    put(ui, vec2(x + 9.0, cy - l.size.y * 0.5), &l, color);
+/// A small rounded label: `fill` tinted at 18%, `ink` the text. Returns its width.
+fn pill(ui: &mut Ui, x: f32, cy: f32, text: &str, fill: Color, ink: Color) -> f32 {
+    let l = lay(ui, text, 12.0, Weight::Semibold, false);
+    let (w, h) = (l.size.x + 20.0, l.size.y + 6.0);
+    let r = Rect::from_min_size(vec2(x, cy - h * 0.5), vec2(w, h));
+    ui.painter().fill(r, Corner::Capsule, fill.alpha(0.20));
+    put(ui, vec2(x + 10.0, cy - l.size.y * 0.5), &l, ink);
     w
 }
 
@@ -248,7 +187,7 @@ fn press_area(ui: &mut Ui, id: Id, rect: Rect, label: &str) -> Response {
 
 fn paint_button(ui: &mut Ui, look: &Look, r: &Response, tone: Tone) -> Color {
     let (bg, fg) = match tone {
-        Tone::Fill(c) => (c, look.on_accent),
+        Tone::Fill(c) => (c, on_color(c)),
         Tone::Plain => (look.button, look.text),
     };
     let bg = if r.held {
@@ -317,6 +256,77 @@ fn text_button(
 /// A command on one line, for the card: line breaks and runs of spaces become single spaces.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One theme to pick, drawn as its own background; true when it was clicked.
+fn theme_chip(ui: &mut Ui, look: &Look, name: &str, dark: bool, app: &mut model::Appearance) -> bool {
+    let size = vec2(76.0, 56.0);
+    let r = ui.allocate_response(size, Sense::Click);
+    record_with(|| format!("theme {name}"), r.rect);
+    ui.ctx.focusable(r.id);
+    if r.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let preview = model::Appearance { theme: name.to_string(), ..app.clone() };
+    let b = crate::look::Backdrop::new(dark, &preview);
+    let selected = app.theme == name;
+    {
+        let mut p = ui.painter();
+        p.gradient(r.rect, Corner::Radius(12.0), b.from, b.to, vec2(0.9, 1.0));
+        if selected {
+            p.stroke(r.rect.expand(2.0), Corner::Radius(14.0), 2.5, look.accent);
+        } else {
+            p.stroke(r.rect, Corner::Radius(12.0), 1.0, look.line);
+        }
+    }
+    let label = lay(ui, theme_label(name), 11.5, Weight::Semibold, false);
+    let at = vec2(r.rect.center().x - label.size.x * 0.5, r.rect.max.y - label.size.y - 5.0);
+    let ink = on_color(b.to.lerp(b.from, 0.5));
+    put(ui, at, &label, ink);
+    ui.focus_ring(r.id, r.rect, Corner::Radius(12.0));
+    if let Some(n) = ui.access(r.id, Role::Button, r.rect) {
+        n.label(theme_label(name));
+    }
+    let clicked = r.clicked && !selected;
+    if clicked {
+        app.theme = name.to_string();
+    }
+    clicked
+}
+
+/// A row of accent colours; the first (a ring) means the theme's own accent.
+fn accent_row(ui: &mut Ui, look: &Look, app: &mut model::Appearance) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        for (i, choice) in std::iter::once(None).chain(ACCENTS.iter().copied().map(Some)).enumerate() {
+            let r = ui.allocate_response(vec2(30.0, 30.0), Sense::Click);
+            record_with(|| format!("accent {i}"), r.rect);
+            ui.ctx.focusable(r.id);
+            if r.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let selected = app.accent == choice;
+            let mut p = ui.painter();
+            match choice {
+                Some(c) => p.fill(r.rect.shrink(3.0), Corner::Capsule, Color::hex(c)),
+                None => {
+                    p.stroke(r.rect.shrink(4.0), Corner::Capsule, 2.0, look.sub);
+                    p.fill(r.rect.shrink(11.0), Corner::Capsule, look.accent);
+                }
+            }
+            if selected {
+                p.stroke(r.rect, Corner::Capsule, 2.5, look.text);
+            }
+            if let Some(n) = ui.access(r.id, Role::Button, r.rect) {
+                n.label(if choice.is_none() { "Theme accent" } else { "Accent colour" });
+            }
+            if r.clicked && !selected {
+                app.accent = choice;
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// A library button for dialogs; recorded for the tests.
@@ -419,9 +429,9 @@ fn more_menu(
 /// What `draw_list` hands back: the clicks, in order.
 type Acts = Vec<Act>;
 
-fn status_text(status: &Status, look: &Look) -> (Color, String) {
+fn status_text(status: &Status, look: &Look) -> (Color, Color, String) {
     let (kind, label) = status_label(status);
-    (look.status(kind), label)
+    (look.status(kind), look.status_text(kind), label)
 }
 
 pub struct Gui {
@@ -443,6 +453,8 @@ pub struct Gui {
     quit_text: String,
     /// The in-window menu bar, for platforms without a global one.
     show_menu: bool,
+    /// The appearance changed and still has to be written once the pointer is released.
+    appearance_dirty: bool,
 }
 
 impl Gui {
@@ -462,6 +474,7 @@ impl Gui {
             delete_text: String::new(),
             quit_text: String::new(),
             show_menu: !cfg!(target_os = "macos"),
+            appearance_dirty: false,
         }
     }
 
@@ -481,6 +494,7 @@ impl Gui {
             || c.confirm_quit
             || c.show_about
             || c.show_cli
+            || c.show_settings
     }
 
     fn dark(&self) -> bool {
@@ -533,9 +547,18 @@ impl Gui {
             }
         }
 
-        let look = Look::new(self.dark());
+        if self.appearance_dirty && !ctx.input.down {
+            self.appearance_dirty = false;
+            self.core.appearance_changed();
+        }
+        let look = Look::new(self.dark(), &self.core.config.appearance);
         ctx.theme.dark = look.dark;
-        ctx.theme.accent = look.blue;
+        ctx.theme.accent = look.accent;
+        ctx.theme.reduce_transparency = self.core.config.appearance.reduce_transparency;
+        // The library's own widgets and every `lay` call follow the text size.
+        ctx.theme.body_size = 14.0 * look.k;
+        ctx.theme.caption_size = 12.0 * look.k;
+        ctx.theme.title_size = 24.0 * look.k;
         self.core.expire_notice();
         self.toast_notice(ctx);
 
@@ -547,11 +570,13 @@ impl Gui {
         let modal = self.modal_open();
         let mut y = MARGIN;
         if self.show_menu {
-            self.menu_bar(ctx, rect(MARGIN, y, width, MENU_H), modal);
-            y += MENU_H + GAP;
+            let h = MENU_H * look.k;
+            self.menu_bar(ctx, rect(MARGIN, y, width, h), modal);
+            y += h + GAP;
         }
-        self.top_bar(ctx, &look, rect(MARGIN, y, width, BAR_H), modal);
-        y += BAR_H + GAP + 4.0;
+        let bar_h = BAR_H * look.k;
+        self.top_bar(ctx, &look, rect(MARGIN, y, width, bar_h), modal);
+        y += bar_h + GAP + 4.0;
 
         let log_h = (screen.height() * 0.32).clamp(150.0, 300.0);
         let log_top = (screen.height() - MARGIN - log_h).max(y + 80.0);
@@ -626,14 +651,18 @@ impl Gui {
         Panel::new("top", area).corner(Corner::Radius(24.0)).padding(0.0).show(ctx, |ui| {
             ui.enabled = !modal;
             let cy = area.center().y;
-            let w = put_mid(ui, area.min.x + 22.0, cy, "Panidock", 20.0, Weight::Bold, look.blue);
-            let color = if running > 0 { look.green } else { look.faint };
-            pill(ui, area.min.x + 22.0 + w + 14.0, cy, &format!("{running}/{total} running"), color);
+            let w = put_mid(ui, area.min.x + 22.0, cy, "Panidock", 21.0, Weight::Bold, look.title);
+            let (fill, ink) = if running > 0 { (look.green, look.text_green) } else { (look.faint, look.sub) };
+            pill(ui, area.min.x + 22.0 + w + 14.0, cy, &format!("{running}/{total} running"), fill, ink);
 
             let right = area.max.x - 14.0;
             let toggle = rect(right - 40.0, cy - 15.0, 40.0, 30.0);
             let add = rect(toggle.min.x - 8.0 - 96.0, cy - 15.0, 96.0, 30.0);
-            if text_button(ui, look, "add", add, Some(Glyph::Plus), "Add", "Add a command", Tone::Fill(look.blue)) {
+            let gear = rect(add.min.x - 8.0 - 40.0, cy - 15.0, 40.0, 30.0);
+            if icon_button(ui, look, "settings", gear, Glyph::Gear, "Settings", Tone::Plain) {
+                acts.push(Action::Settings);
+            }
+            if text_button(ui, look, "add", add, Some(Glyph::Plus), "Add", "Add a command", Tone::Fill(look.accent)) {
                 acts.push(Action::NewCommand);
             }
             if all_active {
@@ -670,7 +699,7 @@ impl Gui {
                     "Select a command to see its output.",
                     13.5,
                     Weight::Regular,
-                    look.faint,
+                    look.log_faint,
                 );
                 return;
             };
@@ -679,13 +708,13 @@ impl Gui {
             let mut x = area.min.x + 22.0;
             let title = format!("Output  ·  {}", core.config.entries[idx].name);
             let title = fit(ui, &title, 14.0, Weight::Semibold, false, (area.width() - 330.0).max(80.0));
-            put(ui, vec2(x, cy - title.size.y * 0.5), &title, look.text);
+            put(ui, vec2(x, cy - title.size.y * 0.5), &title, look.log_text);
             x += title.size.x + 12.0;
             if proc.is_active() {
-                x += pill(ui, x, cy, "live", look.green) + 6.0;
+                x += pill(ui, x, cy, "live", look.green, look.log_green) + 6.0;
             }
-            x += pill(ui, x, cy, "stdout", look.green) + 6.0;
-            pill(ui, x, cy, "stderr", look.red);
+            x += pill(ui, x, cy, "stdout", look.green, look.log_green) + 6.0;
+            pill(ui, x, cy, "stderr", look.red, look.log_red);
             let clear = rect(area.max.x - 22.0 - 36.0, cy - 14.0, 36.0, 28.0);
             if icon_button(ui, look, "clear", clear, Glyph::Clear, "Clear output", Tone::Plain) {
                 proc.clear_logs();
@@ -706,6 +735,7 @@ impl Gui {
         self.env_dialog(ctx, look);
         self.rename_dialog(ctx);
         self.delete_dialog(ctx);
+        self.settings_dialog(ctx, look);
         self.about_dialog(ctx);
         self.cli_dialog(ctx);
     }
@@ -893,6 +923,114 @@ impl Gui {
         }
     }
 
+    fn settings_dialog(&mut self, ctx: &mut Context, look: &Look) {
+        let mut open = self.core.show_settings;
+        let mut close = false;
+        let mut queue: Vec<Action> = Vec::new();
+        let mut reset = false;
+        let mut changed = false;
+        let mut login = self.core.login_enabled;
+        let mut mode = self.core.config.theme as usize;
+        let dark = self.dark();
+        let height = (ctx.screen.height() - 170.0).clamp(240.0, 560.0);
+        let app = &mut self.core.config.appearance;
+        modal(ctx, Id::new("settings"), &mut open, 580.0, |ui| {
+            ui.subheading("Settings");
+            ScrollArea::new().id("settings").height(height).show(ui, |ui| {
+                section(ui, "General", |ui| {
+                    let r = ui.toggle(&mut login, "Start Panidock when I log in");
+                    record("Start at login", r.rect);
+                    if r.changed {
+                        queue.push(Action::ToggleLogin);
+                    }
+                    let where_ = if cfg!(target_os = "macos") {
+                        "a login item (a LaunchAgent in ~/Library/LaunchAgents)"
+                    } else {
+                        "an autostart entry (in ~/.config/autostart)"
+                    };
+                    ui.secondary(&format!(
+                        "Adds {where_}. It starts once you sign in after a restart, then any command marked \"Start automatically\" starts with it."
+                    ));
+                });
+                section(ui, "Appearance", |ui| {
+                    ui.caption("Mode");
+                    if ui.segmented(&mut mode, &["Match system", "Light", "Dark"]).changed {
+                        queue.push([Action::ThemeSystem, Action::ThemeLight, Action::ThemeDark][mode.min(2)]);
+                    }
+                    ui.space(4.0);
+                    ui.caption("Theme");
+                    ui.horizontal(|ui| {
+                        for name in THEMES.iter().map(|t| t.name).chain(["custom"]) {
+                            if theme_chip(ui, look, name, dark, app) {
+                                changed = true;
+                            }
+                        }
+                    });
+                    if app.theme == "custom" {
+                        ui.caption("Background, top left to bottom right");
+                        ui.horizontal(|ui| {
+                            let fallback = look.backdrop;
+                            let mut from = app.bg_from.map_or(fallback.from, Color::hex);
+                            let mut to = app.bg_to.map_or(fallback.to, Color::hex);
+                            if ui.color_picker(&mut from).changed {
+                                app.bg_from = Some(from.to_hex());
+                                changed = true;
+                            }
+                            if ui.color_picker(&mut to).changed {
+                                app.bg_to = Some(to.to_hex());
+                                changed = true;
+                            }
+                        });
+                    }
+                    ui.space(4.0);
+                    ui.caption("Accent");
+                    if accent_row(ui, look, app) {
+                        changed = true;
+                    }
+                    ui.space(4.0);
+                    ui.caption(&format!("Card solidity {:.0}%  (higher is easier to read)", app.solid * 100.0));
+                    let r = ui.slider(&mut app.solid, MIN_SOLID..=1.0);
+                    record("Card solidity", r.rect);
+                    changed |= r.changed;
+                    ui.caption(&format!("Text size {:.0}%", app.text * 100.0));
+                    let r = ui.slider(&mut app.text, MIN_TEXT..=MAX_TEXT);
+                    record("Text size", r.rect);
+                    changed |= r.changed;
+                    ui.space(4.0);
+                    let r = ui.toggle(&mut app.glow, "Soft glow in the background");
+                    record("Background glow", r.rect);
+                    changed |= r.changed;
+                    let r = ui.toggle(&mut app.reduce_transparency, "Reduce transparency");
+                    record("Reduce transparency", r.rect);
+                    changed |= r.changed;
+                    ui.space(4.0);
+                    if dialog_button(ui, "Reset", false) {
+                        reset = true;
+                    }
+                });
+            });
+            ui.space(8.0);
+            ui.horizontal_right(|ui| {
+                if dialog_button(ui, "Done", true) {
+                    close = true;
+                }
+            });
+        });
+        for action in queue {
+            menu::push(action);
+        }
+        if reset {
+            self.core.reset_appearance();
+        } else if changed {
+            self.appearance_dirty = true;
+        }
+        self.core.show_settings = open && !close;
+        if !self.core.show_settings && self.appearance_dirty {
+            self.appearance_dirty = false;
+            self.core.appearance_changed();
+        }
+    }
+
     fn about_dialog(&mut self, ctx: &mut Context) {
         let mut open = self.core.show_about;
         let mut close = false;
@@ -962,6 +1100,7 @@ impl App for Gui {
         self.sys_dark = window.theme().is_none_or(|t| t == rust_glass::winit::window::Theme::Dark);
         #[cfg(target_os = "macos")]
         {
+            crate::macicon::set_dock_icon();
             crate::macquit::install(wake);
             crate::macmenu::install(wake);
         }
@@ -970,13 +1109,13 @@ impl App for Gui {
 
 fn paint_background(ctx: &mut Context, look: &Look) {
     let screen = ctx.screen.expand(64.0);
-    let (a, b, blob1, blob2) = if look.dark {
-        (Color::hex(0x15122E), Color::hex(0x0A2B3B), Color::hex(0x5B3FD1).alpha(0.55), Color::hex(0x0E9AA7).alpha(0.40))
-    } else {
-        (Color::hex(0xDCE7FF), Color::hex(0xF5DDF3), Color::hex(0x9DB8FF).alpha(0.70), Color::hex(0xFFC6A8).alpha(0.55))
-    };
+    let b = look.backdrop;
+    let (a, to, blob1, blob2) = (b.from, b.to, b.blob1, b.blob2);
     let mut p = ctx.background();
-    p.gradient(screen, 0.0, a, b, vec2(0.9, 1.0));
+    p.gradient(screen, 0.0, a, to, vec2(0.9, 1.0));
+    if !b.glow {
+        return p.blur(screen, 0.0, 90.0);
+    }
     let big = screen.width().max(screen.height()) * 0.5;
     p.fill(
         Rect::from_center_size(
@@ -1024,14 +1163,14 @@ fn draw_list(ui: &mut Ui, look: &Look, core: &Core) -> Acts {
             let idxs = core.group_indices(g);
             let collapsed = show_headers && core.collapsed.contains(g);
             if show_headers {
-                let r = ui.allocate(vec2(ui.available_width(), HEAD_H));
+                let r = ui.allocate(vec2(ui.available_width(), HEAD_H * look.k));
                 group_header(ui, look, core, g, &idxs, collapsed, r, &mut acts);
             }
             if collapsed {
                 continue;
             }
             for &i in &idxs {
-                let r = ui.allocate(vec2(ui.available_width(), ROW_H));
+                let r = ui.allocate(vec2(ui.available_width(), ROW_H * look.k));
                 command_row(ui, look, core, i, r, &mut acts);
             }
             ui.space(8.0);
@@ -1105,7 +1244,7 @@ fn group_header(
     let icon = if collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
     ui.painter().icon(vec2(r.min.x + 14.0, cy), 15.0, icon, look.faint);
     let title = if g.is_empty() { "Ungrouped" } else { g };
-    let title = fit(ui, title, 14.0, Weight::Semibold, false, (title_area.width() - 150.0).max(40.0));
+    let title = fit(ui, title, 15.0, Weight::Semibold, false, (title_area.width() - 150.0).max(40.0));
     put(ui, vec2(r.min.x + 30.0, cy - title.size.y * 0.5), &title, look.sub);
     put_mid(
         ui,
@@ -1124,7 +1263,7 @@ fn group_header(
 fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &mut Acts) {
     let e = &core.config.entries[i];
     let proc = &core.procs[i];
-    let (color, label) = status_text(&proc.status(), look);
+    let (color, ink, label) = status_text(&proc.status(), look);
     let active = proc.is_active();
     let selected = core.selected == Some(i);
     let cy = r.center().y;
@@ -1143,7 +1282,7 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
             r,
             Corner::Radius(18.0),
             if selected { 1.5 } else { 1.0 },
-            if selected { look.blue } else { look.line },
+            if selected { look.accent } else { look.line },
         );
         p.fill(rect(r.min.x + 8.0, r.min.y + 14.0, 4.0, r.height() - 28.0), Corner::Capsule, color);
     }
@@ -1185,41 +1324,43 @@ fn command_row(ui: &mut Ui, look: &Look, core: &Core, i: usize, r: Rect, acts: &
     }
 
     let text_w = (buttons_left - r.min.x - 40.0).max(60.0);
-    let name = fit(ui, &e.name, 16.0, Weight::Semibold, false, (text_w - 150.0).max(80.0));
+    let name = fit(ui, &e.name, 17.0, Weight::Semibold, false, (text_w - 150.0).max(80.0));
     put(ui, vec2(r.min.x + 26.0, r.min.y + 12.0), &name, look.text);
-    let label = fit(ui, &label, 11.5, Weight::Semibold, false, (text_w - name.size.x - 30.0).max(40.0));
+    let label = fit(ui, &label, 12.0, Weight::Semibold, false, (text_w - name.size.x - 30.0).max(40.0));
     let pill_x = r.min.x + 26.0 + name.size.x + 10.0;
-    let pill_w = label.size.x + 18.0;
+    let pill_w = label.size.x + 20.0;
+    let pill_h = label.size.y + 6.0;
     ui.painter().fill(
-        rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - 10.0, pill_w, 20.0),
+        rect(pill_x, r.min.y + 12.0 + name.size.y * 0.5 - pill_h * 0.5, pill_w, pill_h),
         Corner::Capsule,
-        color.alpha(0.18),
+        color.alpha(0.20),
     );
-    put(ui, vec2(pill_x + 9.0, r.min.y + 12.0 + name.size.y * 0.5 - label.size.y * 0.5), &label, color);
+    put(ui, vec2(pill_x + 10.0, r.min.y + 12.0 + name.size.y * 0.5 - label.size.y * 0.5), &label, ink);
     let vars = core.config.effective_env(i).len();
     if vars > 0 {
         let x = pill_x + pill_w + 6.0;
         let badge = format!("env {vars}");
-        let l = lay(ui, &badge, 11.0, Weight::Medium, false);
+        let l = lay(ui, &badge, 11.5, Weight::Medium, false);
         if x + l.size.x + 16.0 < buttons_left - 8.0 {
             let cy = r.min.y + 12.0 + name.size.y * 0.5;
-            let badge_rect = rect(x, cy - 9.0, l.size.x + 14.0, 18.0);
+            let badge_rect = rect(x, cy - l.size.y * 0.5 - 2.0, l.size.x + 14.0, l.size.y + 4.0);
             record("env badge", badge_rect);
-            ui.painter().stroke(badge_rect, Corner::Capsule, 1.0, look.faint.alpha(0.6));
-            put(ui, vec2(x + 7.0, cy - l.size.y * 0.5), &l, look.faint);
+            ui.painter().stroke(badge_rect, Corner::Capsule, 1.0, look.sub.alpha(0.55));
+            put(ui, vec2(x + 7.0, cy - l.size.y * 0.5), &l, look.sub);
         }
     }
-    let command = fit(ui, &one_line(&e.command), 12.0, Weight::Regular, true, text_w);
-    put(ui, vec2(r.min.x + 26.0, r.max.y - 12.0 - command.size.y), &command, look.faint);
+    let command = fit(ui, &one_line(&e.command), 12.5, Weight::Regular, true, text_w);
+    put(ui, vec2(r.min.x + 26.0, r.max.y - 13.0 - command.size.y), &command, look.sub);
 }
 
 /// The log of one command, one row per line, newest at the bottom.
 fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool, seen: &mut usize) {
+    let (row_h, tag_w) = (LOG_ROW_H * look.k, TAG_W * look.k);
     let total = proc.with_logs(|l| l.len());
     let longest = proc.with_logs(|l| l.iter().map(|x| x.text.len().min(MAX_SHOWN)).max().unwrap_or(0));
     let advance = lay(ui, "MMMMMMMMMM", LOG_FONT, Weight::Regular, true).size.x / 10.0;
-    let content_w = (TAG_W + longest as f32 * advance + 24.0).clamp(body.width(), 60_000.0);
-    let max_y = (total as f32 * LOG_ROW_H - body.height()).max(0.0);
+    let content_w = (tag_w + longest as f32 * advance + 24.0).clamp(body.width(), 60_000.0);
+    let max_y = (total as f32 * row_h - body.height()).max(0.0);
     // The scroll area clamps to the content size of the previous frame. When lines were added,
     // lay the frame out again so it knows the new end before we move to it.
     let grew = total != *seen;
@@ -1241,7 +1382,7 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
         }
         ScrollArea::both().id("logs").height(body.height()).content_width(content_w).show_rows(
             ui,
-            LOG_ROW_H,
+            row_h,
             total,
             |ui, range| {
                 ui.spacing = 0.0;
@@ -1250,18 +1391,18 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
                     logs.iter().skip(range.start).take(range.len()).map(|l| (l.stream, l.text.clone())).collect()
                 });
                 for (stream, text) in &rows {
-                    let row = ui.allocate(vec2(content_w, LOG_ROW_H));
+                    let row = ui.allocate(vec2(content_w, row_h));
                     let (tag, tag_color, text_color) = match stream {
-                        Stream::Out => ("OUT", look.green.alpha(0.7), look.green),
-                        Stream::Err => ("ERR", look.red, look.red),
-                        Stream::Sys => ("SYS", look.faint, look.sub),
+                        Stream::Out => ("OUT", look.log_green.alpha(0.75), look.log_green),
+                        Stream::Err => ("ERR", look.log_red, look.log_red),
+                        Stream::Sys => ("SYS", look.log_faint, look.log_sub),
                     };
                     if *stream == Stream::Err {
                         ui.painter().fill(row, 0.0, look.red.alpha(0.10));
                     }
                     let tag = lay(ui, tag, 10.5, Weight::Semibold, true);
                     put(ui, vec2(row.min.x + 4.0, row.center().y - tag.size.y * 0.5), &tag, tag_color);
-                    let mut x = row.min.x + TAG_W;
+                    let mut x = row.min.x + tag_w;
                     let shown: String = text.chars().take(MAX_SHOWN).collect();
                     for seg in ansi::parse(&shown, look.dark) {
                         let color = seg.color.map_or(text_color, |c| {
@@ -1276,7 +1417,7 @@ fn draw_log(ui: &mut Ui, look: &Look, proc: &Proc, body: Rect, follow: &mut bool
         );
         // Scrolled up: stop following. Back at the bottom: follow again.
         if !(grew && *follow) {
-            *follow = scroll_offset(ui, "logs").y >= max_y - 2.0 * LOG_ROW_H;
+            *follow = scroll_offset(ui, "logs").y >= max_y - 2.0 * row_h;
         }
     });
 }
@@ -1969,6 +2110,168 @@ mod tests {
         assert!(r.gui.modal_open());
     }
 
+    /// Turns the (sandboxed) login entry off when created and when dropped, even on a panic.
+    struct LoginGuard;
+
+    impl LoginGuard {
+        fn new() -> Self {
+            let _ = crate::login::disable();
+            LoginGuard
+        }
+    }
+
+    impl Drop for LoginGuard {
+        fn drop(&mut self) {
+            let _ = crate::login::disable();
+        }
+    }
+
+    fn settings(r: &mut Rig) {
+        menu::push(Action::Settings);
+        r.idle(25);
+        assert!(r.gui.core.show_settings);
+    }
+
+    /// The dialog scrolls; bring its lower controls into view.
+    fn scroll_settings_down(r: &mut Rig) {
+        r.frame(&[Event::PointerMoved(vec2(490.0, 300.0))]);
+        r.frame(&[Event::Scroll(vec2(0.0, -3000.0))]);
+        r.idle(40);
+    }
+
+    #[test]
+    fn the_gear_button_and_the_menu_open_settings_and_done_closes_them() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.click_on("Settings");
+        r.idle(25);
+        assert!(r.gui.core.show_settings && r.gui.modal_open());
+        r.click_on("Done");
+        assert!(!r.gui.core.show_settings);
+
+        r.idle(30);
+        settings(&mut r);
+        r.key(Key::Escape);
+        r.idle(20);
+        assert!(!r.gui.core.show_settings);
+    }
+
+    #[test]
+    fn picking_a_theme_and_an_accent_changes_the_look_and_is_saved_after_release() {
+        let _g = lock();
+        let dir = crate::testutil::temp_dir("settings-save");
+        let store = dir.join("c.json");
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.config = r.gui.core.config.with_store(store.clone());
+        settings(&mut r);
+        assert_eq!(r.gui.core.config.appearance.theme, "aurora");
+
+        r.click_on("theme ocean");
+        assert_eq!(r.gui.core.config.appearance.theme, "ocean");
+        assert!(!r.gui.appearance_dirty, "written once the button went up");
+        assert_eq!(crate::model::Config::load_from([store.clone()]).appearance.theme, "ocean");
+
+        r.click_on("accent 3");
+        assert_eq!(r.gui.core.config.appearance.accent, Some(crate::look::ACCENTS[2]));
+        r.click_on("accent 0");
+        assert_eq!(r.gui.core.config.appearance.accent, None);
+        // Clicking the theme that is already chosen changes nothing.
+        r.click_on("theme ocean");
+        assert_eq!(r.gui.core.config.appearance.theme, "ocean");
+
+        r.click_on("theme custom");
+        assert_eq!(r.gui.core.config.appearance.theme, "custom");
+        r.idle(10);
+    }
+
+    #[test]
+    fn the_switches_and_sliders_change_the_appearance() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        settings(&mut r);
+        assert!(r.gui.core.config.appearance.glow && !r.gui.core.config.appearance.reduce_transparency);
+        scroll_settings_down(&mut r);
+        r.click_on("Reduce transparency");
+        assert!(r.gui.core.config.appearance.reduce_transparency);
+        r.click_on("Background glow");
+        assert!(!r.gui.core.config.appearance.glow);
+
+        // A click at the right end of a slider takes its maximum.
+        let slider = r.rects("Text size")[0];
+        let before = r.gui.core.config.appearance.text;
+        r.click(vec2(slider.max.x - 2.0, slider.center().y));
+        assert!(r.gui.core.config.appearance.text > before, "{}", r.gui.core.config.appearance.text);
+        let solid = r.rects("Card solidity")[0];
+        r.click(vec2(solid.max.x - 2.0, solid.center().y));
+        assert!(r.gui.core.config.appearance.solid > 0.95);
+    }
+
+    #[test]
+    fn reset_brings_back_the_default_look_but_keeps_the_mode() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.gui.core.config.theme = 2;
+        r.gui.core.config.appearance.theme = "sunset".into();
+        r.gui.core.config.appearance.text = 1.3;
+        settings(&mut r);
+        scroll_settings_down(&mut r);
+        r.click_on("Reset");
+        assert_eq!(r.gui.core.config.appearance, crate::model::Appearance::default());
+        assert_eq!(r.gui.core.config.theme, 2);
+    }
+
+    #[test]
+    fn the_start_at_login_switch_follows_and_changes_the_login_entry() {
+        let _g = lock();
+        let _login = LoginGuard::new();
+        let mut r = Rig::new(vec![]);
+        settings(&mut r);
+        assert!(!r.gui.core.login_enabled);
+        r.click_on("Start at login");
+        r.idle(3);
+        assert!(r.gui.core.login_enabled && crate::login::is_enabled());
+        r.click_on("Start at login");
+        r.idle(3);
+        assert!(!r.gui.core.login_enabled && !crate::login::is_enabled());
+    }
+
+    #[test]
+    fn larger_text_makes_the_rows_taller_and_extremes_still_draw() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "web"), sleeper("b", "")]);
+        let normal = r.rects("row 0")[0].height();
+        r.gui.core.config.appearance.text = 1.4;
+        r.idle(3);
+        let big = r.rects("row 0")[0].height();
+        assert!(big > normal * 1.3, "{normal} -> {big}");
+        r.gui.core.config.appearance.text = 0.85;
+        r.idle(3);
+        assert!(r.rects("row 0")[0].height() < normal);
+
+        for theme in ["graphite", "sunset", "forest", "custom"] {
+            for dark in [1u8, 2] {
+                r.gui.core.config.theme = dark;
+                r.gui.core.config.appearance = crate::model::Appearance {
+                    theme: theme.into(),
+                    reduce_transparency: dark == 1,
+                    ..Default::default()
+                };
+                r.idle(2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_mode_buttons_in_settings_use_the_existing_theme_actions() {
+        let _g = lock();
+        let mut r = Rig::new(vec![]);
+        settings(&mut r);
+        menu::push(Action::ThemeLight);
+        r.idle(3);
+        assert_eq!(r.gui.core.config.theme, 1);
+        assert!(!r.ctx.theme.dark);
+    }
+
     #[test]
     fn cli_dialog_closes_with_its_button() {
         let _g = lock();
@@ -2124,13 +2427,18 @@ mod tests {
         let _g = lock();
         let mut ctx = Context::new();
         for dark in [true, false] {
-            let look = Look::new(dark);
+            let look = Look::new(dark, &crate::model::Appearance::default());
             ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.0, &[]);
             region(&mut ctx, "t", rect(0.0, 0.0, 400.0, 300.0), |ui| {
                 for g in [Glyph::Play, Glyph::Stop, Glyph::Restart, Glyph::More, Glyph::Clear, Glyph::Plus] {
                     draw_glyph(&mut ui.painter(), vec2(20.0, 20.0), 20.0, g, look.text);
                 }
-                for kind in [StatusKind::Idle, StatusKind::Good, StatusKind::Busy, StatusKind::Bad] {
+                for kind in [
+                    crate::core::StatusKind::Idle,
+                    crate::core::StatusKind::Good,
+                    crate::core::StatusKind::Busy,
+                    crate::core::StatusKind::Bad,
+                ] {
                     assert_ne!(look.status(kind).a, 0.0);
                 }
             });
@@ -2185,6 +2493,7 @@ mod tests {
                 "quit" => gui.core.confirm_quit = true,
                 "delete" => gui.core.confirm_delete = Some(1),
                 "cli" => gui.core.show_cli = true,
+                "settings" => gui.core.show_settings = true,
                 _ => gui.core.show_about = true,
             }
         }

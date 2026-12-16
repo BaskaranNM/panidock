@@ -9,6 +9,7 @@ mod guard;
 mod gui;
 mod icon;
 mod login;
+mod look;
 #[cfg(target_os = "macos")]
 mod macicon;
 #[cfg(target_os = "macos")]

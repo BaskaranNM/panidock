@@ -10,6 +10,7 @@ pub enum Action {
     Import,
     ExportAll,
     ToggleLogin,
+    Settings,
     StartAll,
     StopAll,
     RestartAll,
@@ -41,6 +42,8 @@ pub const MENUS: &[(&str, &[Item])] = &[
             Item::Act(ExportAll, "Export All…"),
             Item::Sep,
             Item::Act(ToggleLogin, "Start at Login"),
+            Item::Sep,
+            Item::Act(Settings, "Settings…"),
             Item::Sep,
             Item::Act(Quit, "Quit Panidock"),
         ],
@@ -78,6 +81,7 @@ impl Action {
             Import => "import",
             ExportAll => "export-all",
             ToggleLogin => "toggle-login",
+            Settings => "settings",
             StartAll => "start-all",
             StopAll => "stop-all",
             RestartAll => "restart-all",
@@ -128,11 +132,12 @@ mod tests {
     use crate::testutil::lock;
     use std::collections::HashSet;
 
-    const ALL: [Action; 16] = [
+    const ALL: [Action; 17] = [
         NewCommand,
         Import,
         ExportAll,
         ToggleLogin,
+        Settings,
         StartAll,
         StopAll,
         RestartAll,
@@ -234,9 +239,10 @@ mod tests {
             Item::Act(_, label) => assert_eq!(*label, "Start at Login"),
             Item::Sep => unreachable!(),
         }
-        // set apart by separators on both sides, directly before Quit's separator
+        // set apart by separators on both sides, followed by Settings and then Quit
         assert!(matches!(items[pos - 1], Item::Sep) && matches!(items[pos + 1], Item::Sep));
-        assert!(matches!(items[pos + 2], Item::Act(Quit, _)));
+        assert!(matches!(items[pos + 2], Item::Act(Settings, _)));
+        assert!(matches!(items[pos + 3], Item::Sep) && matches!(items[pos + 4], Item::Act(Quit, _)));
         // it lives in exactly one menu, exactly once
         assert_eq!(menu_actions().iter().filter(|a| **a == ToggleLogin).count(), 1);
     }

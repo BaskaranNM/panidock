@@ -2,6 +2,86 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Built-in themes. "custom" uses the colours stored in `Appearance`.
+pub const THEMES: &[&str] = &["aurora", "graphite", "ocean", "sunset", "forest", "custom"];
+
+/// How the window looks, apart from light or dark (that is `Config::theme`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Appearance {
+    /// One of `THEMES`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Accent colour (0xRRGGBB) replacing the theme's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<u32>,
+    /// Background gradient of the "custom" theme (0xRRGGBB, top left to bottom right).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_from: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_to: Option<u32>,
+    /// How solid cards and the log are, from `MIN_SOLID` to 1. Higher reads better.
+    #[serde(default = "default_solid")]
+    pub solid: f32,
+    /// Size of all text, from `MIN_TEXT` to `MAX_TEXT` (1 is the default size).
+    #[serde(default = "default_text")]
+    pub text: f32,
+    /// Soft coloured glows in the background.
+    #[serde(default = "default_true")]
+    pub glow: bool,
+    /// Denser glass, for people who find transparency hard to read.
+    #[serde(default)]
+    pub reduce_transparency: bool,
+}
+
+pub const MIN_SOLID: f32 = 0.55;
+pub const MIN_TEXT: f32 = 0.85;
+pub const MAX_TEXT: f32 = 1.4;
+
+fn default_theme() -> String {
+    "aurora".into()
+}
+fn default_solid() -> f32 {
+    0.82
+}
+fn default_text() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance {
+            theme: default_theme(),
+            accent: None,
+            bg_from: None,
+            bg_to: None,
+            solid: default_solid(),
+            text: default_text(),
+            glow: true,
+            reduce_transparency: false,
+        }
+    }
+}
+
+impl Appearance {
+    /// Brings hand-edited or older values into range: an unknown theme becomes the default, numbers
+    /// are clamped (and a NaN replaced), colours lose any bits above 0xRRGGBB.
+    pub fn sanitized(mut self) -> Self {
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = default_theme();
+        }
+        let fix = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        self.solid = fix(self.solid, MIN_SOLID, 1.0, default_solid());
+        self.text = fix(self.text, MIN_TEXT, MAX_TEXT, default_text());
+        for c in [&mut self.accent, &mut self.bg_from, &mut self.bg_to] {
+            *c = c.map(|v| v & 0xFF_FFFF);
+        }
+        self
+    }
+}
+
 /// Environment variables, sorted by name so the saved file and the editor are stable.
 pub type Env = BTreeMap<String, String>;
 
@@ -35,6 +115,8 @@ pub struct Config {
     /// 0 = follow the OS, 1 = light, 2 = dark.
     #[serde(default)]
     pub theme: u8,
+    #[serde(default)]
+    pub appearance: Appearance,
     /// Variables for every command.
     #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
@@ -138,6 +220,7 @@ impl Config {
     /// Unique non-zero ids, and `next_id` past the largest. Hand-written or very old files may
     /// have none, which would make every edit hit the first entry.
     fn normalize(&mut self) {
+        self.appearance = std::mem::take(&mut self.appearance).sanitized();
         let mut seen = std::collections::HashSet::new();
         self.next_id = self.next_id.max(self.entries.iter().map(|e| e.id).max().unwrap_or(0));
         for i in 0..self.entries.len() {
@@ -1052,5 +1135,84 @@ mod env_tests {
         assert!(
             import_json(&format!(r#"[{{"command":"ls","env":{{{many}}}}}]"#)).unwrap_err().contains("more than 256")
         );
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::testutil::temp_dir;
+
+    #[test]
+    fn the_defaults_are_the_aurora_theme_with_readable_cards() {
+        let a = Appearance::default();
+        assert_eq!(a.theme, "aurora");
+        assert!(a.solid > 0.75 && (a.text - 1.0).abs() < f32::EPSILON);
+        assert!(a.glow && !a.reduce_transparency);
+        assert!(a.accent.is_none() && a.bg_from.is_none() && a.bg_to.is_none());
+        assert_eq!(a.clone().sanitized(), a, "the defaults are already valid");
+    }
+
+    #[test]
+    fn sanitizing_repairs_unknown_themes_bad_numbers_and_wide_colours() {
+        let wild = Appearance {
+            theme: "neon".into(),
+            accent: Some(0xFF12_3456),
+            bg_from: Some(u32::MAX),
+            bg_to: Some(0),
+            solid: 0.1,
+            text: 9.0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(wild.theme, "aurora");
+        assert_eq!((wild.accent, wild.bg_from, wild.bg_to), (Some(0x12_3456), Some(0xFF_FFFF), Some(0)));
+        assert_eq!((wild.solid, wild.text), (MIN_SOLID, MAX_TEXT));
+
+        let low = Appearance { solid: 5.0, text: 0.0, ..Default::default() }.sanitized();
+        assert_eq!((low.solid, low.text), (1.0, MIN_TEXT));
+        let nan = Appearance { solid: f32::NAN, text: f32::INFINITY, ..Default::default() }.sanitized();
+        assert_eq!((nan.solid, nan.text), (default_solid(), default_text()));
+        for name in THEMES {
+            let a = Appearance { theme: name.to_string(), ..Default::default() }.sanitized();
+            assert_eq!(&a.theme, name);
+        }
+    }
+
+    #[test]
+    fn appearance_is_saved_and_old_files_get_the_defaults() {
+        let custom = Appearance {
+            theme: "custom".into(),
+            accent: Some(0xFF8800),
+            bg_from: Some(0x102030),
+            bg_to: Some(0x304050),
+            solid: 0.9,
+            text: 1.2,
+            glow: false,
+            reduce_transparency: true,
+        };
+        let c = Config { appearance: custom.clone(), ..Default::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.appearance, custom);
+
+        let plain = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!plain.contains("accent") && !plain.contains("bg_from"), "unset colours are not written: {plain}");
+        let old: Config = serde_json::from_str(r#"{"entries":[],"next_id":0,"theme":2}"#).unwrap();
+        assert_eq!(old.appearance, Appearance::default());
+        let partial: Config = serde_json::from_str(r#"{"appearance":{"theme":"ocean"}}"#).unwrap();
+        assert_eq!(partial.appearance.theme, "ocean");
+        assert!(partial.appearance.glow, "missing fields take their defaults, not false");
+    }
+
+    #[test]
+    fn loading_a_hand_edited_file_repairs_the_appearance() {
+        let dir = temp_dir("appearance-load");
+        let file = dir.join("commands.json");
+        std::fs::write(&file, r#"{"appearance":{"theme":"nope","solid":42.0,"text":0.01,"accent":4294967295}}"#)
+            .unwrap();
+        let c = Config::load_from([file]);
+        assert_eq!(c.appearance.theme, "aurora");
+        assert_eq!((c.appearance.solid, c.appearance.text), (1.0, MIN_TEXT));
+        assert_eq!(c.appearance.accent, Some(0xFF_FFFF));
     }
 }

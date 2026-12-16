@@ -9,7 +9,7 @@ Failed) and its own output pane. Commands persist across launches.
 - Add any command line; it runs through your login shell.
 - Stop signals the whole process group, so shell wrappers and their children die together.
 - Optional per-command: start when the app opens, auto-restart on unexpected exit (2s delay).
-- **Start at login:** File > Start at Login (or `panidock login on|off|status`) registers the app
+- **Start at login:** File > Settings… (Cmd+, on macOS) has a "Start Panidock when I log in" switch, or use File > Start at Login (or `panidock login on|off|status`) registers the app
   with the OS so it opens when you log in: a LaunchAgent on macOS
   (`~/Library/LaunchAgents/dev.panidock.app.plist`), an XDG autostart entry on Linux
   (`~/.config/autostart/panidock.desktop`). Combine it with each command's "start when the app
@@ -24,6 +24,25 @@ Failed) and its own output pane. Commands persist across launches.
 - Config: `<config dir>/panidock/commands.json` (`~/Library/Application Support` on macOS,
   `~/.config` on Linux). It is written atomically, and a file that cannot be parsed is renamed to
   `commands.json.corrupt-<time>` instead of being overwritten.
+
+## Settings and themes
+
+File > Settings… (Cmd+, on macOS, or the gear in the top bar) opens one dialog for everything about
+how Panidock behaves and looks. Changes apply at once and are saved.
+
+- **Start at login.** Registers the app to open when you sign in after a restart: a LaunchAgent on
+  macOS, an XDG autostart entry on Linux. A desktop app cannot run before anyone has logged in, so
+  "after boot" means the first sign-in. Commands marked "Start automatically" start with it.
+- **Mode.** Match system, Light or Dark (also under View > Theme).
+- **Theme.** Aurora, Graphite, Ocean, Sunset, Forest, or Custom (pick your own two background colours).
+- **Accent.** The theme's own, or one of eight colours.
+- **Readability.** Card solidity (how opaque the cards and log are), text size (85% to 140%), a switch
+  for the background glow, and "Reduce transparency" for nearly solid surfaces.
+
+Text colours are not fixed: each is moved lighter or darker until it clears a contrast ratio against the
+worst spot of whatever background and card solidity you chose (4.5:1 or better, 7:1 for main text on the
+built-in themes), so a custom theme cannot make the window unreadable. Reset puts the look back to the
+default and keeps your light/dark choice.
 
 ## Environment variables
 
