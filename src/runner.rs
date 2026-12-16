@@ -1378,6 +1378,11 @@ mod tests {
                     p.stop();
                     assert!(wait_for(&p, |s| *s == Status::Stopped));
                 }
+                // The stop was honoured after the child existed: it is on its way down.
+                Status::Stopping => {
+                    assert!(wait_for(&p, |s| *s == Status::Stopped));
+                    assert!(wait_secs(5, || lock(&p.0).pid.is_none()));
+                }
                 s => panic!("unexpected {s:?}"),
             }
             assert!(wait_secs(5, || !p.is_active()));
