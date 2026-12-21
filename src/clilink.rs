@@ -39,7 +39,8 @@ fn slot(dir: &Path) -> Slot {
 
 /// The link that already points at `exe`, if any.
 pub fn installed_link(home: &Path, exe: &Path) -> Option<PathBuf> {
-    candidates(home).into_iter().find(|d| slot(d) == Slot::Link(exe.to_path_buf())).map(|d| d.join("panidock"))
+    let same = |target: &Path| target == exe || target.canonicalize().is_ok_and(|t| t == exe);
+    candidates(home).into_iter().find(|d| matches!(slot(d), Slot::Link(t) if same(&t))).map(|d| d.join("panidock"))
 }
 
 /// The profile file that sets the PATH of the user's shell, when it is one we know how to edit.
@@ -200,12 +201,17 @@ fn shell_path() -> Vec<PathBuf> {
     TEST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The running binary by its real path: started through the link, the OS reports the link itself.
+fn this_exe() -> io::Result<PathBuf> {
+    std::env::current_exe()?.canonicalize()
+}
+
 fn no_home() -> io::Error {
     io::Error::other("cannot find your home folder")
 }
 
 pub fn is_installed() -> bool {
-    match (home(), std::env::current_exe()) {
+    match (home(), this_exe()) {
         (Some(h), Ok(exe)) => installed_link(&h, &exe).is_some(),
         _ => false,
     }
@@ -213,7 +219,7 @@ pub fn is_installed() -> bool {
 
 pub fn install() -> io::Result<Installed> {
     let home = home().ok_or_else(no_home)?;
-    install_in(&home, &std::env::current_exe()?, &shell_path(), &shell())
+    install_in(&home, &this_exe()?, &shell_path(), &shell())
 }
 
 pub fn remove() -> io::Result<Vec<PathBuf>> {
@@ -298,6 +304,17 @@ mod tests {
         assert_eq!(installed_link(&home, &exe), Some(done.link.clone()));
         // Doing it again changes nothing.
         assert_eq!(install_in(&home, &exe, &[bin], "/bin/zsh").unwrap().link, done.link);
+    }
+
+    #[test]
+    fn a_link_that_goes_through_another_link_still_counts() {
+        let home = temp_dir("cl-chain");
+        let real = home.join("panidock-real");
+        std::fs::write(&real, "bin").unwrap();
+        let via = home.join("via");
+        std::os::unix::fs::symlink(&real, &via).unwrap();
+        install_in(&home, &via, &[home.join(".local/bin")], "/bin/zsh").unwrap();
+        assert!(installed_link(&home, &real.canonicalize().unwrap()).is_some());
     }
 
     #[test]
