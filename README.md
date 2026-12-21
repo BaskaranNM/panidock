@@ -120,10 +120,19 @@ when these repository secrets exist (Settings > Secrets and variables > Actions)
 | `APPLE_TEAM_ID` | the 10-character team id |
 | `APPLE_APP_PASSWORD` | an app-specific password from appleid.apple.com |
 
-Without them the app is still signed, but only ad-hoc, so the first open needs one approval:
-right-click > Open (macOS 14 and older), or System Settings > Privacy & Security > "Open Anyway"
-(macOS 15 and newer). A copy downloaded with `curl`, or built locally, is never quarantined and opens
-straight away.
+Without them the app is only ad-hoc signed, and a `.dmg` downloaded in a browser carries the
+quarantine mark, so the first open needs one approval: System Settings > Privacy & Security >
+"Open Anyway" (macOS 15 and newer), or right-click > Open (macOS 14 and older).
+
+### Installing without the warning
+
+Files fetched by `curl` or `gh` are never quarantined, so `packaging/macos/install.sh` downloads the
+latest `.dmg` that way, checks its SHA-256, and copies `Panidock.app` to /Applications:
+
+    gh auth login                                  # once; the repository is private
+    sh packaging/macos/install.sh                  # or: sh packaging/macos/install.sh v0.1.1
+
+Building from source (`cargo build --release`) is not quarantined either.
 
 ## Agents and the CLI
 
