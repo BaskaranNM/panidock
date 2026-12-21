@@ -813,7 +813,9 @@ mod tests {
 
         // Running
         let p = Proc::new();
-        p.start(&full_entry(1, "r", "", "sleep 30"));
+        p.start(&full_entry(1, "r", "", "trap '' TERM; echo ready; sleep 30"));
+        // Stop only once SIGTERM is ignored, or the process may die before it is `stopping`.
+        assert!(wait(|| p.with_logs(|l| l.iter().any(|x| x.text == "ready"))));
         let v = state_of(&e, &p);
         assert_eq!(v["state"], "running");
         assert!(v["pid"].as_u64().unwrap() > 1);
