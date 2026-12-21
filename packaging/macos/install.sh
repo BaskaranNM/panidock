@@ -1,15 +1,16 @@
 #!/bin/sh
-# Install the latest Panidock into /Applications without the "unidentified developer" prompt.
+# Install the latest Panidock into Applications without the "unidentified developer" prompt.
 #
 #   sh install.sh [TAG]          # e.g. v0.1.1; the latest release by default
 #
 # macOS only warns about files that carry the quarantine mark, which browsers add. This script
 # downloads with gh or curl (no mark), verifies the SHA-256, and clears the mark on what it copies.
-# Environment: APPLICATIONS (install folder, /Applications), PANIDOCK_DMG (use this local .dmg).
+# Environment: APPLICATIONS (install folder; /Applications, or ~/Applications when that is not writable), PANIDOCK_DMG (use this local .dmg).
 set -eu
 
 repo=BaskaranNM/panidock
 dest=${APPLICATIONS:-/Applications}
+if [ -z "${APPLICATIONS:-}" ] && [ ! -w /Applications ]; then dest=$HOME/Applications; fi
 tag=${1:-}
 case "$(uname -m)" in arm64) arch=arm64 ;; x86_64) arch=x64 ;; *) echo "unsupported CPU: $(uname -m)" >&2; exit 1 ;; esac
 
