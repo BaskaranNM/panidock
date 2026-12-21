@@ -5,7 +5,7 @@
 #
 # macOS only warns about files that carry the quarantine mark, which browsers add. This script
 # downloads with gh or curl (no mark), verifies the SHA-256, and clears the mark on what it copies.
-# Environment: APPLICATIONS (install folder; /Applications, or ~/Applications when that is not writable), PANIDOCK_DMG (use this local .dmg).
+# Environment: PANIDOCK_BIN (where the panidock command is linked, ~/.local/bin), APPLICATIONS (install folder; /Applications, or ~/Applications when that is not writable), PANIDOCK_DMG (use this local .dmg).
 set -eu
 
 repo=BaskaranNM/panidock
@@ -43,3 +43,10 @@ rm -rf "$dest/Panidock.app"
 ditto "$mp/Panidock.app" "$dest/Panidock.app"
 xattr -dr com.apple.quarantine "$dest/Panidock.app" 2>/dev/null || true
 echo "installed $dest/Panidock.app"
+
+# The same binary is the command line tool: put it on the PATH.
+bindir=${PANIDOCK_BIN:-$HOME/.local/bin}
+mkdir -p "$bindir"
+ln -sf "$dest/Panidock.app/Contents/MacOS/panidock" "$bindir/panidock"
+echo "linked $bindir/panidock"
+case ":$PATH:" in *":$bindir:"*) ;; *) echo "note: add $bindir to your PATH to use the panidock command" ;; esac

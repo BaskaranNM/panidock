@@ -101,8 +101,8 @@ without publishing anything. Every file has a SHA-256 next to it.
 | `panidock-<tag>-macos-<arch>.tar.gz` | the bare binary, for the command line |
 | `panidock-<tag>-linux-x64.tar.gz` | the binary, the icon, a launcher entry and `install.sh` (installs under `~/.local`, adds Panidock to the app menu; `./install.sh --uninstall` removes it) |
 
-To use the CLI from the macOS app, link it onto your PATH:
-`ln -s /Applications/Panidock.app/Contents/MacOS/panidock /usr/local/bin/panidock`. Start at login
+To use the CLI from the macOS app, link it onto your PATH (the installer below does this in
+`~/.local/bin`): `ln -s /Applications/Panidock.app/Contents/MacOS/panidock ~/.local/bin/panidock`. Start at login
 records the path of the running binary, so move `Panidock.app` to Applications before switching it on.
 
 ### Signing the macOS app
