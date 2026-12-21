@@ -87,16 +87,43 @@ Linux build needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-rende
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request: `cargo fmt --check`
 (Linux), `cargo clippy -- -D warnings` and the tests on macOS and Linux.
 
-`.github/workflows/release.yml` builds the optimized binary for macOS arm64, macOS x64 and Linux x64.
-Push a tag that matches the version in `Cargo.toml` to publish a GitHub Release with the archives and
-their SHA-256 files:
+`.github/workflows/release.yml` builds the optimized binary for macOS arm64, macOS x64 and Linux x64
+and packages it. Push a tag that matches the version in `Cargo.toml` to publish a GitHub Release:
 
-    git tag v0.1.0 && git push origin v0.1.0
+    git tag v0.1.1 && git push origin v0.1.1
 
-"Run workflow" on the release workflow builds the same archives as downloadable workflow artifacts
-without publishing anything. The binaries are not code-signed: on macOS a downloaded copy is
-quarantined, so run `xattr -d com.apple.quarantine panidock` once (or allow it in System Settings >
-Privacy & Security).
+"Run workflow" on the release workflow builds the same files as downloadable workflow artifacts
+without publishing anything. Every file has a SHA-256 next to it.
+
+| File | What it is |
+|---|---|
+| `panidock-<tag>-macos-<arch>.dmg` | `Panidock.app` with the logo, in a disk image: drag it to Applications |
+| `panidock-<tag>-macos-<arch>.tar.gz` | the bare binary, for the command line |
+| `panidock-<tag>-linux-x64.tar.gz` | the binary, the icon, a launcher entry and `install.sh` (installs under `~/.local`, adds Panidock to the app menu; `./install.sh --uninstall` removes it) |
+
+To use the CLI from the macOS app, link it onto your PATH:
+`ln -s /Applications/Panidock.app/Contents/MacOS/panidock /usr/local/bin/panidock`. Start at login
+records the path of the running binary, so move `Panidock.app` to Applications before switching it on.
+
+### Signing the macOS app
+
+macOS only opens an app without a warning when it is signed with an Apple **Developer ID** and
+notarized, and that needs a paid Apple Developer Program membership. The release workflow does both
+when these repository secrets exist (Settings > Secrets and variables > Actions):
+
+| Secret | Value |
+|---|---|
+| `APPLE_CERTIFICATE` | the "Developer ID Application" certificate exported as `.p12`, base64-encoded (`base64 -i cert.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | the password you gave the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | the certificate name, e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `APPLE_ID` | your Apple ID e-mail |
+| `APPLE_TEAM_ID` | the 10-character team id |
+| `APPLE_APP_PASSWORD` | an app-specific password from appleid.apple.com |
+
+Without them the app is still signed, but only ad-hoc, so the first open needs one approval:
+right-click > Open (macOS 14 and older), or System Settings > Privacy & Security > "Open Anyway"
+(macOS 15 and newer). A copy downloaded with `curl`, or built locally, is never quarantined and opens
+straight away.
 
 ## Agents and the CLI
 

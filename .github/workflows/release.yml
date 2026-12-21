@@ -60,22 +60,59 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
 
+      - name: Import the Apple signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "::warning::no Apple signing secrets: the macOS app is only ad-hoc signed, so macOS asks users to approve it"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
       - name: Package
         shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           label="${GITHUB_REF_NAME//\//-}"
           name="panidock-${label}-${{ matrix.name }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/panidock" README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
-          ls -l "$name.tar.gz"*
+          bin="target/${{ matrix.target }}/release/panidock"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir dist
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Panidock.app in a disk image, with the logo, for double-clicking.
+            packaging/macos/package.sh "$bin" "$version" dist "$name"
+            # The bare binary, for the command line.
+            mkdir "$name"
+            cp "$bin" README.md "$name/"
+            tar czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          else
+            packaging/linux/package.sh "$bin" dist "$name"
+          fi
+          ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: panidock-${{ matrix.name }}
-          path: panidock-*.tar.gz*
+          path: dist/*
           if-no-files-found: error
 
   release:

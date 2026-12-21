@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Panidock
+GenericName=Command runner
+Comment=Run and watch long-lived commands such as SSH tunnels
+Exec=@BIN@
+Icon=panidock
+Terminal=false
+Categories=Development;Utility;
+Keywords=ssh;tunnel;process;
+StartupWMClass=panidock
