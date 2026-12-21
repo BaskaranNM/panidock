@@ -101,9 +101,15 @@ without publishing anything. Every file has a SHA-256 next to it.
 | `panidock-<tag>-macos-<arch>.tar.gz` | the bare binary, for the command line |
 | `panidock-<tag>-linux-x64.tar.gz` | the binary, the icon, a launcher entry and `install.sh` (installs under `~/.local`, adds Panidock to the app menu; `./install.sh --uninstall` removes it) |
 
-To use the CLI from the macOS app, link it onto your PATH (the installer below does this in
-`~/.local/bin`): `ln -s /Applications/Panidock.app/Contents/MacOS/panidock ~/.local/bin/panidock`. Start at login
-records the path of the running binary, so move `Panidock.app` to Applications before switching it on.
+**The `panidock` command.** The app and the command are one binary. Like VS Code's "Install 'code'
+command in PATH", Agent > Install Command Line Tool (or the switch under Settings > Terminal, or
+`panidock link on`) links it into a folder that is already on your shell's PATH (`~/.local/bin`,
+`~/bin`, `/usr/local/bin` or `/opt/homebrew/bin`, whichever is writable). If none is, it links
+`~/.local/bin` and adds that folder to `~/.zshrc` (or your bash profile) on a line marked
+`# added by Panidock`. Agent > Remove Command Line Tool removes the link and that line again. Nothing
+happens until you ask, and a file named `panidock` that is not a link is never replaced. Start at
+login records the path of the running binary, so move `Panidock.app` to Applications before
+switching it on.
 
 ### Signing the macOS app
 

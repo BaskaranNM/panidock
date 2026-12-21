@@ -141,6 +141,8 @@ pub struct Core {
     pub quit_ok: bool,
     /// Whether the OS login entry exists (cached; checked at start and on every toggle).
     pub login_enabled: bool,
+    /// Whether `~/.local/bin/panidock` links to this binary.
+    pub cli_installed: bool,
 }
 
 impl Core {
@@ -164,6 +166,7 @@ impl Core {
         let mut core = Core::with_config(config, procs, shared);
         core.notice = notice;
         core.login_enabled = crate::login::is_enabled();
+        core.cli_installed = crate::clilink::is_installed();
         core
     }
 
@@ -178,6 +181,7 @@ impl Core {
         let selected = if config.entries.is_empty() { None } else { Some(0) };
         Core {
             login_enabled: false,
+            cli_installed: false,
             notice: None,
             shared,
             confirm_quit: false,
@@ -500,6 +504,16 @@ impl Core {
             Action::ToggleLogin => {
                 let (enabled, msg) = crate::login::toggle();
                 self.login_enabled = enabled;
+                self.say(msg);
+            }
+            Action::InstallCli => {
+                let (installed, msg) = crate::clilink::install_message();
+                self.cli_installed = installed;
+                self.say(msg);
+            }
+            Action::RemoveCli => {
+                let (installed, msg) = crate::clilink::remove_message();
+                self.cli_installed = installed;
                 self.say(msg);
             }
             Action::Import => self.import(),
@@ -1366,6 +1380,25 @@ mod tests {
         assert!(!app.login_enabled);
         assert!(!crate::login::is_enabled(), "the entry was removed again");
         assert_eq!(app.notice.as_ref().unwrap().0, "Panidock will no longer start at login");
+    }
+
+    #[test]
+    fn install_and_remove_the_command_say_what_happened() {
+        let _g = lock();
+        let _ = crate::clilink::remove();
+        let mut app = app_of(vec![]);
+        assert!(!app.cli_installed);
+
+        app.dispatch(Action::InstallCli);
+        assert!(app.cli_installed && crate::clilink::is_installed());
+        assert!(app.notice.as_ref().unwrap().0.starts_with("The panidock command is ready"));
+
+        app.dispatch(Action::RemoveCli);
+        assert!(!app.cli_installed && !crate::clilink::is_installed());
+        assert_eq!(app.notice.as_ref().unwrap().0, "The panidock command was removed");
+
+        app.dispatch(Action::RemoveCli);
+        assert_eq!(app.notice.as_ref().unwrap().0, "The panidock command was not installed");
     }
 
     #[test]

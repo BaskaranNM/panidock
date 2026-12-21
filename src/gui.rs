@@ -930,6 +930,7 @@ impl Gui {
         let mut reset = false;
         let mut changed = false;
         let mut login = self.core.login_enabled;
+        let mut cli = self.core.cli_installed;
         let mut mode = self.core.config.theme as usize;
         let dark = self.dark();
         let height = (ctx.screen.height() - 170.0).clamp(240.0, 560.0);
@@ -1007,6 +1008,16 @@ impl Gui {
                     if dialog_button(ui, "Reset", false) {
                         reset = true;
                     }
+                });
+                section(ui, "Terminal", |ui| {
+                    let r = ui.toggle(&mut cli, "Use the panidock command in Terminal");
+                    record("Command line tool", r.rect);
+                    if r.changed {
+                        queue.push(if cli { Action::InstallCli } else { Action::RemoveCli });
+                    }
+                    ui.secondary(
+                        "Links ~/.local/bin/panidock to this app, so you can run panidock status, start, stop and logs from any shell (and let agents do the same).",
+                    );
                 });
             });
             ui.space(8.0);
@@ -2233,6 +2244,22 @@ mod tests {
         r.click_on("Start at login");
         r.idle(3);
         assert!(!r.gui.core.login_enabled && !crate::login::is_enabled());
+    }
+
+    #[test]
+    fn the_command_line_switch_installs_and_removes_the_command() {
+        let _g = lock();
+        let _ = crate::clilink::remove();
+        let mut r = Rig::new(vec![]);
+        settings(&mut r);
+        scroll_settings_down(&mut r);
+        assert!(!r.gui.core.cli_installed);
+        r.click_on("Command line tool");
+        r.idle(3);
+        assert!(r.gui.core.cli_installed && crate::clilink::is_installed());
+        r.click_on("Command line tool");
+        r.idle(3);
+        assert!(!r.gui.core.cli_installed && !crate::clilink::is_installed());
     }
 
     #[test]

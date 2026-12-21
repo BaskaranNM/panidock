@@ -3,6 +3,7 @@ compile_error!("Panidock supports macOS and Linux only");
 
 mod agent;
 mod ansi;
+mod clilink;
 mod core;
 mod ctl;
 mod guard;

@@ -316,13 +316,14 @@ pub const USAGE: &str = "\
 panidock: control the running Panidock app
 
 USAGE
-  panidock status [NAME] [-g GROUP] [--json]      show state (all commands by default)
-  panidock start   NAME | -g GROUP | --all        start commands
-  panidock stop    NAME | -g GROUP | --all        stop commands
-  panidock restart NAME | -g GROUP | --all        restart commands
-  panidock logs    NAME [-n LINES] [--errors]     recent output (default 100 lines)
-  panidock setup   [--force] [--remove]            install or remove the Claude Code skill
-  panidock login   [on|off|status]                 start the app when you log in
+  panidock status [NAME] [-g GROUP] [--json]    show state (all commands by default)
+  panidock start   NAME | -g GROUP | --all      start commands
+  panidock stop    NAME | -g GROUP | --all      stop commands
+  panidock restart NAME | -g GROUP | --all      restart commands
+  panidock logs    NAME [-n LINES] [--errors]   recent output (default 100 lines)
+  panidock setup   [--force] [--remove]         install or remove the Claude Code skill
+  panidock login   [on|off|status]              start the app when you log in
+  panidock link    [on|off|status]              put the panidock command in ~/.local/bin
 
 OPTIONS
   -g, --group GROUP   act on every command in a group
@@ -337,10 +338,66 @@ controlled; add or edit them in the app.
 
 EXIT CODES  0 ok, 1 error, 2 app not running";
 
+/// Add terminal colors to the help text and the status table. The text itself does not change, and
+/// nothing else (logs, JSON) is touched.
+fn colorize(out: &str, op: &str) -> String {
+    const BOLD: &str = "\x1b[1m";
+    const RESET: &str = "\x1b[0m";
+    let mut state_col = None;
+    let mut lines = Vec::new();
+    for line in out.lines() {
+        let painted = if matches!(op, "help" | "-h" | "--help") {
+            if matches!(line, "USAGE" | "OPTIONS") {
+                format!("{BOLD}{line}{RESET}")
+            } else if let Some(rest) = line.strip_prefix("EXIT CODES") {
+                format!("{BOLD}EXIT CODES{RESET}{rest}")
+            } else {
+                line.to_string()
+            }
+        } else if line.starts_with("NAME") {
+            state_col = line.find("STATE");
+            format!("{BOLD}{line}{RESET}")
+        } else if let Some(col) = state_col.filter(|&c| line.len() > c && line.is_char_boundary(c)) {
+            let word_end = line[col..].find(' ').map_or(line.len(), |i| col + i);
+            let color = match &line[col..word_end] {
+                "running" => "\x1b[32m",
+                "stopped" => "\x1b[2m",
+                "stopping" | "exited" => "\x1b[33m",
+                "failed" => "\x1b[31m",
+                _ => "",
+            };
+            if color.is_empty() {
+                line.to_string()
+            } else {
+                format!("{}{color}{}{RESET}{}", &line[..col], &line[col..word_end], &line[word_end..])
+            }
+        } else {
+            line.to_string()
+        };
+        lines.push(painted);
+    }
+    lines.join("\n") + if out.ends_with('\n') { "\n" } else { "" }
+}
+
+/// Color only for a person at a terminal: never into a pipe or file (agents read this output), and
+/// not when NO_COLOR is set (https://no-color.org).
+fn wants_color() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && std::env::var("TERM").is_ok_and(|t| t != "dumb")
+        && unsafe { libc::isatty(1) == 1 }
+}
+
 pub fn cli(args: Vec<String>) -> i32 {
+    let op = args.first().cloned().unwrap_or_default();
+    let plain = args.iter().any(|a| a == "--json");
     match run_cli(args, info_path().as_deref()) {
         Ok(out) => {
-            print!("{out}");
+            let tint = !plain && matches!(op.as_str(), "help" | "-h" | "--help" | "status" | "ls" | "list");
+            if tint && wants_color() {
+                print!("{}", colorize(&out, &op));
+            } else {
+                print!("{out}");
+            }
             0
         }
         Err((code, msg)) => {
@@ -363,6 +420,9 @@ fn run_cli(args: Vec<String>, info: Option<&Path>) -> Result<String, (i32, Strin
     }
     if op == "login" {
         return crate::login::cli(&it.collect::<Vec<_>>());
+    }
+    if op == "link" {
+        return crate::clilink::cli(&it.collect::<Vec<_>>());
     }
     let op = match op.as_str() {
         "ls" | "list" | "status" => "status",
@@ -672,6 +732,42 @@ mod tests {
     }
 
     /// Run the CLI against a fake app that answers `data`; returns the CLI result and the request seen.
+    #[test]
+    fn colors_headings_and_states_without_changing_the_text() {
+        let table = "NAME   GROUP  STATE    DETAIL\nweb    g      running  pid 1\ndb     g      stopped  \nx      g      failed   boom\ny      g      exited   code 3\nz      g      stopping \n";
+        let out = colorize(table, "status");
+        let strip = |t: &str| {
+            let mut r = String::new();
+            let mut esc = false;
+            for c in t.chars() {
+                match (esc, c) {
+                    (false, '\x1b') => esc = true,
+                    (true, 'm') => esc = false,
+                    (false, c) => r.push(c),
+                    _ => {}
+                }
+            }
+            r
+        };
+        assert_eq!(strip(&out), table, "only escape codes were added");
+        assert!(out.contains("\x1b[32mrunning\x1b[0m") && out.contains("\x1b[31mfailed\x1b[0m"));
+        assert!(out.contains("\x1b[2mstopped") && out.contains("\x1b[33mexited") && out.contains("\x1b[1mNAME"));
+
+        let help = colorize(USAGE, "--help");
+        assert_eq!(strip(&help), USAGE);
+        assert!(help.contains("\x1b[1mUSAGE\x1b[0m") && help.contains("\x1b[1mEXIT CODES\x1b[0m"));
+        assert_eq!(colorize("", "status"), "");
+        assert_eq!(colorize("no table here\n", "status"), "no table here\n");
+    }
+
+    #[test]
+    fn the_usage_descriptions_line_up() {
+        // The description starts after the last run of spaces on the line.
+        let cols: Vec<usize> =
+            USAGE.lines().filter(|l| l.starts_with("  panidock ")).map(|l| l.rfind("  ").unwrap() + 2).collect();
+        assert!(cols.len() >= 8 && cols.iter().all(|c| *c == cols[0]), "{cols:?}");
+    }
+
     fn cli_with(args: &[&str], data: Value) -> (Result<String, (i32, String)>, Value) {
         let dir = temp_dir("clifake");
         let (port, rx) = fake_server(ok_reply(data));

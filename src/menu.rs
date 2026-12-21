@@ -18,6 +18,8 @@ pub enum Action {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
+    InstallCli,
+    RemoveCli,
     InstallSkill,
     RemoveSkill,
     CliHelp,
@@ -68,7 +70,13 @@ pub const MENUS: &[(&str, &[Item])] = &[
     ),
     (
         "Agent",
-        &[Item::Act(InstallSkill, "Install Claude Code Skill"), Item::Act(RemoveSkill, "Remove Claude Code Skill")],
+        &[
+            Item::Act(InstallCli, "Install Command Line Tool"),
+            Item::Act(RemoveCli, "Remove Command Line Tool"),
+            Item::Sep,
+            Item::Act(InstallSkill, "Install Claude Code Skill"),
+            Item::Act(RemoveSkill, "Remove Claude Code Skill"),
+        ],
     ),
     ("Help", &[Item::Act(CliHelp, "Command-Line Usage…"), Item::Act(About, "About Panidock")]),
 ];
@@ -89,6 +97,8 @@ impl Action {
             ThemeSystem => "theme-system",
             ThemeLight => "theme-light",
             ThemeDark => "theme-dark",
+            InstallCli => "cli-install",
+            RemoveCli => "cli-remove",
             InstallSkill => "skill-install",
             RemoveSkill => "skill-remove",
             CliHelp => "cli-help",
@@ -132,7 +142,7 @@ mod tests {
     use crate::testutil::lock;
     use std::collections::HashSet;
 
-    const ALL: [Action; 17] = [
+    const ALL: [Action; 19] = [
         NewCommand,
         Import,
         ExportAll,
@@ -145,6 +155,8 @@ mod tests {
         ThemeSystem,
         ThemeLight,
         ThemeDark,
+        InstallCli,
+        RemoveCli,
         InstallSkill,
         RemoveSkill,
         CliHelp,
