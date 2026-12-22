@@ -544,7 +544,7 @@ impl Gui {
         {
             crate::macmenu::sync_theme(self.core.config.theme);
             crate::macmenu::sync_login(self.core.login_enabled);
-            crate::macmenu::sync_cli(self.core.cli_installed);
+            crate::macmenu::sync_toggles(self.core.cli_installed, self.core.skill_installed);
             // The macOS menu, Cmd+Q and the Dock quit without a window close; macquit blocks those.
             if crate::macquit::REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let effect = self.core.quit_blocked();
@@ -627,7 +627,12 @@ impl Gui {
                                         (None, Action::ToggleLogin) => self.core.login_enabled,
                                         _ => false,
                                     };
-                                    let label = menu::label(*a, label, self.core.cli_installed);
+                                    let on = match a {
+                                        Action::ToggleCli => self.core.cli_installed,
+                                        Action::ToggleSkill => self.core.skill_installed,
+                                        _ => false,
+                                    };
+                                    let label = menu::label(*a, label, on);
                                     let r = ui.add(MenuItem::new(label).checked(checked));
                                     record(label, r.rect);
                                     if r.clicked {
@@ -937,6 +942,7 @@ impl Gui {
         let mut changed = false;
         let mut login = self.core.login_enabled;
         let mut cli = self.core.cli_installed;
+        let mut skill = self.core.skill_installed;
         let mut mode = self.core.config.theme as usize;
         let dark = self.dark();
         let height = (ctx.screen.height() - 170.0).clamp(240.0, 560.0);
@@ -1023,6 +1029,16 @@ impl Gui {
                     }
                     ui.secondary(
                         "Links ~/.local/bin/panidock to this app, so you can run panidock status, start, stop and logs from any shell (and let agents do the same).",
+                    );
+                });
+                section(ui, "Agents", |ui| {
+                    let r = ui.toggle(&mut skill, "Claude Code skill");
+                    record("Claude Code skill", r.rect);
+                    if r.changed {
+                        queue.push(Action::ToggleSkill);
+                    }
+                    ui.secondary(
+                        "Writes a skill to ~/.claude/skills/panidock so Claude Code can start, stop and read your commands through the panidock command (turn that on above). Nothing is written until you switch this on.",
                     );
                 });
             });
@@ -2274,6 +2290,24 @@ mod tests {
         r.click_on("Command line tool");
         r.idle(3);
         assert!(!r.gui.core.cli_installed && !crate::clilink::is_installed());
+    }
+
+    #[test]
+    fn the_claude_skill_switch_installs_and_removes_the_skill() {
+        let _g = lock();
+        let claude = crate::agent::claude_dir().unwrap();
+        let _ = crate::agent::remove(&claude, true);
+        let mut r = Rig::new(vec![]);
+        settings(&mut r);
+        scroll_settings_down(&mut r);
+        assert!(!r.gui.core.skill_installed);
+        r.click_on("Claude Code skill");
+        r.idle(3);
+        assert!(r.gui.core.skill_installed && crate::agent::is_installed());
+        r.click_on("Claude Code skill");
+        r.idle(3);
+        assert!(!r.gui.core.skill_installed && !crate::agent::is_installed());
+        let _ = std::fs::remove_dir_all(&claude);
     }
 
     #[test]

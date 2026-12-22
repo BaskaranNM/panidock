@@ -177,8 +177,8 @@ does; they cannot stop other software on your account. If that matters, deny Cla
 `<config dir>/panidock/control.json` in your Claude Code permissions.
 
 **The skill is opt-in.** Panidock never writes into Claude Code's folder by itself. When you want
-agents to know about it, install the skill yourself, from the app (Agent > Install Claude Code Skill)
-or the CLI. It goes to `~/.claude/skills/panidock` (or under `$CLAUDE_CONFIG_DIR`), never overwrites
+agents to know about it, install the skill yourself, from the app (Agent > Install Claude Code Skill, which then reads Uninstall, or
+Settings > Agents) or the CLI. The app looks at the folder each time, so it always shows the real state. It goes to `~/.claude/skills/panidock` (or under `$CLAUDE_CONFIG_DIR`), never overwrites
 a skill file you wrote yourself (or one it cannot read), and pre-approves only the read-only calls.
 After an upgrade run it again to refresh the file:
 

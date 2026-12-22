@@ -19,8 +19,7 @@ pub enum Action {
     ThemeLight,
     ThemeDark,
     ToggleCli,
-    InstallSkill,
-    RemoveSkill,
+    ToggleSkill,
     CliHelp,
     About,
     Quit,
@@ -72,17 +71,17 @@ pub const MENUS: &[(&str, &[Item])] = &[
         &[
             Item::Act(ToggleCli, "Install Command Line Tool"),
             Item::Sep,
-            Item::Act(InstallSkill, "Install Claude Code Skill"),
-            Item::Act(RemoveSkill, "Remove Claude Code Skill"),
+            Item::Act(ToggleSkill, "Install Claude Code Skill"),
         ],
     ),
     ("Help", &[Item::Act(CliHelp, "Command-Line Usage…"), Item::Act(About, "About Panidock")]),
 ];
 
-/// The menu title of an action, which for a switch depends on its state.
-pub fn label(action: Action, base: &'static str, cli_installed: bool) -> &'static str {
+/// The menu title of an action, which for a switch depends on whether it is on.
+pub fn label(action: Action, base: &'static str, on: bool) -> &'static str {
     match action {
-        ToggleCli if cli_installed => "Uninstall Command Line Tool",
+        ToggleCli if on => "Uninstall Command Line Tool",
+        ToggleSkill if on => "Uninstall Claude Code Skill",
         _ => base,
     }
 }
@@ -104,8 +103,7 @@ impl Action {
             ThemeLight => "theme-light",
             ThemeDark => "theme-dark",
             ToggleCli => "toggle-cli",
-            InstallSkill => "skill-install",
-            RemoveSkill => "skill-remove",
+            ToggleSkill => "toggle-skill",
             CliHelp => "cli-help",
             About => "about",
             Quit => "quit",
@@ -147,7 +145,7 @@ mod tests {
     use crate::testutil::lock;
     use std::collections::HashSet;
 
-    const ALL: [Action; 18] = [
+    const ALL: [Action; 17] = [
         NewCommand,
         Import,
         ExportAll,
@@ -161,8 +159,7 @@ mod tests {
         ThemeLight,
         ThemeDark,
         ToggleCli,
-        InstallSkill,
-        RemoveSkill,
+        ToggleSkill,
         CliHelp,
         About,
         Quit,
@@ -209,6 +206,9 @@ mod tests {
     fn the_command_line_item_says_what_a_click_would_do() {
         assert_eq!(label(ToggleCli, "Install Command Line Tool", false), "Install Command Line Tool");
         assert_eq!(label(ToggleCli, "Install Command Line Tool", true), "Uninstall Command Line Tool");
+        assert_eq!(label(ToggleSkill, "Install Claude Code Skill", false), "Install Claude Code Skill");
+        assert_eq!(label(ToggleSkill, "Install Claude Code Skill", true), "Uninstall Claude Code Skill");
+        assert_eq!(ToggleSkill.id(), "toggle-skill");
         // Other items keep their title whatever the state.
         assert_eq!(label(Quit, "Quit Panidock", true), "Quit Panidock");
         assert_eq!(ToggleCli.id(), "toggle-cli");

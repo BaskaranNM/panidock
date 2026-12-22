@@ -143,6 +143,8 @@ pub struct Core {
     pub login_enabled: bool,
     /// Whether `~/.local/bin/panidock` links to this binary.
     pub cli_installed: bool,
+    /// Whether the Claude Code skill we wrote is in place.
+    pub skill_installed: bool,
     /// The background install of the command, until it reports back.
     cli_job: Option<std::sync::mpsc::Receiver<(bool, String)>>,
 }
@@ -169,6 +171,7 @@ impl Core {
         core.notice = notice;
         core.login_enabled = crate::login::is_enabled();
         core.cli_installed = crate::clilink::is_installed();
+        core.skill_installed = agent::is_installed();
         core
     }
 
@@ -206,6 +209,7 @@ impl Core {
         Core {
             login_enabled: false,
             cli_installed: false,
+            skill_installed: false,
             cli_job: None,
             notice: None,
             shared,
@@ -524,7 +528,14 @@ impl Core {
             Action::NewCommand if self.editing.is_none() => self.editing = Some(Editing::new(Entry::default(), true)),
             Action::EditEnv if self.env_edit.is_none() => self.open_env(EnvScope::All),
             Action::EditEnv => {}
-            Action::Settings => self.show_settings = true,
+            Action::Settings => {
+                self.show_settings = true;
+                // They may have changed from the command line (`panidock setup`, `panidock link`).
+                if self.cli_job.is_none() {
+                    self.cli_installed = crate::clilink::is_installed();
+                }
+                self.skill_installed = agent::is_installed();
+            }
             Action::NewCommand => {}
             Action::ToggleLogin => {
                 let (enabled, msg) = crate::login::toggle();
@@ -534,7 +545,7 @@ impl Core {
             // One switch. Asking the login shell for its PATH takes seconds, so installing runs on
             // its own thread; the switch shows the new state at once and `poll_cli` corrects it.
             Action::ToggleCli if self.cli_job.is_some() => {}
-            Action::ToggleCli if self.cli_installed => {
+            Action::ToggleCli if crate::clilink::is_installed() => {
                 let (installed, msg) = crate::clilink::remove_message();
                 self.cli_installed = installed;
                 self.say(msg);
@@ -557,11 +568,14 @@ impl Core {
                 effects.push(Effect::ApplyTheme(self.config.theme));
                 self.config.save();
             }
-            Action::InstallSkill | Action::RemoveSkill => {
+            // One switch that acts on what is on disk, so it stays right when `panidock setup`
+            // changed the skill behind the window's back.
+            Action::ToggleSkill => {
                 let msg = match agent::claude_dir() {
-                    Some(dir) => agent::setup_message(&dir, action == Action::RemoveSkill),
+                    Some(dir) => agent::setup_message(&dir, agent::is_installed_in(&dir)),
                     None => "Cannot find your home folder".to_string(),
                 };
+                self.skill_installed = agent::is_installed();
                 self.say(msg);
             }
             Action::CliHelp => self.show_cli = true,
@@ -1166,18 +1180,48 @@ mod tests {
     }
 
     #[test]
-    fn skill_actions_report_what_happened() {
+    fn the_skill_switch_flips_and_follows_what_is_on_disk() {
         let _g = lock();
+        let claude = crate::agent::claude_dir().unwrap();
+        let _ = crate::agent::remove(&claude, true);
         let mut h = H::of(vec![]);
         let say = |h: &mut H, a: Action| {
             h.app.dispatch(a);
             h.app.notice.as_ref().unwrap().0.clone()
         };
-        let _ = say(&mut h, Action::RemoveSkill); // start from a known state
-        assert_eq!(say(&mut h, Action::RemoveSkill), "No panidock skill to remove");
-        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill installed");
-        assert_eq!(say(&mut h, Action::InstallSkill), "Claude Code skill is already up to date");
-        assert_eq!(say(&mut h, Action::RemoveSkill), "Claude Code skill removed");
+        assert!(!h.app.skill_installed);
+        assert_eq!(say(&mut h, Action::ToggleSkill), "Claude Code skill installed");
+        assert!(h.app.skill_installed && crate::agent::is_installed());
+        assert_eq!(say(&mut h, Action::ToggleSkill), "Claude Code skill removed");
+        assert!(!h.app.skill_installed && !crate::agent::is_installed());
+
+        // `panidock setup` installed it behind the window's back: the next click removes it.
+        crate::agent::install(&claude, false).unwrap();
+        assert!(!h.app.skill_installed, "the window has not noticed yet");
+        assert_eq!(say(&mut h, Action::ToggleSkill), "Claude Code skill removed");
+        assert!(!h.app.skill_installed);
+
+        // Opening Settings looks again.
+        crate::agent::install(&claude, false).unwrap();
+        h.app.dispatch(Action::Settings);
+        assert!(h.app.skill_installed);
+        let _ = crate::agent::remove(&claude, true);
+    }
+
+    #[test]
+    fn a_skill_the_user_wrote_is_not_ours_and_is_left_alone() {
+        let _g = lock();
+        let claude = crate::agent::claude_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&claude);
+        let path = crate::agent::skill_path(&claude);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "my own skill").unwrap();
+        let mut h = H::of(vec![]);
+        h.app.dispatch(Action::ToggleSkill);
+        assert!(!h.app.skill_installed, "not ours, so not shown as installed");
+        assert!(h.app.notice.as_ref().unwrap().0.contains("left unchanged"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my own skill");
+        let _ = std::fs::remove_dir_all(&claude);
     }
 
     // ---------- notices ----------
@@ -1778,7 +1822,7 @@ mod tests {
 
         // The explicit action still installs it.
         let mut app = app;
-        app.dispatch(Action::InstallSkill);
+        app.dispatch(Action::ToggleSkill);
         assert!(claude.join("skills").join("panidock").join("SKILL.md").exists());
         let _ = std::fs::remove_dir_all(&claude);
     }

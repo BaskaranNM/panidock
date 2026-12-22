@@ -86,6 +86,15 @@ pub fn install(claude: &Path, force: bool) -> io::Result<Outcome> {
     Ok(if existing.is_some() { Outcome::Updated(path) } else { Outcome::Installed(path) })
 }
 
+/// Whether the skill we wrote is in place. A skill the user wrote or edited does not count.
+pub fn is_installed_in(claude: &Path) -> bool {
+    std::fs::read_to_string(skill_path(claude)).is_ok_and(|t| is_managed(&t))
+}
+
+pub fn is_installed() -> bool {
+    claude_dir().is_some_and(|d| is_installed_in(&d))
+}
+
 /// Remove the skill if we wrote it (or `force`). Returns whether anything was removed.
 pub fn remove(claude: &Path, force: bool) -> io::Result<bool> {
     let path = skill_path(claude);

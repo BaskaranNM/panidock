@@ -13,7 +13,7 @@ thread_local! {
     /// Theme check items in system/light/dark order, kept to update the check mark.
     static THEME_ITEMS: RefCell<Vec<CheckMenuItem>> = const { RefCell::new(Vec::new()) };
     static LOGIN_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
-    static CLI_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+    static TOGGLE_ITEMS: RefCell<Vec<(Action, &'static str, MenuItem)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn accelerator(a: Action) -> Option<Accelerator> {
@@ -79,10 +79,11 @@ pub fn install(wake: impl Fn() + Send + Sync + 'static) {
                     let _ = sub.append(&check);
                     LOGIN_ITEM.with(|l| *l.borrow_mut() = Some(check));
                 }
-                Item::Act(Action::ToggleCli, label) => {
-                    let item = MenuItem::with_id(Action::ToggleCli.id(), *label, true, None);
+                // Install/Uninstall switches: the title says what a click would do.
+                Item::Act(a @ (Action::ToggleCli | Action::ToggleSkill), label) => {
+                    let item = MenuItem::with_id(a.id(), *label, true, None);
                     let _ = sub.append(&item);
-                    CLI_ITEM.with(|c| *c.borrow_mut() = Some(item));
+                    TOGGLE_ITEMS.with(|t| t.borrow_mut().push((*a, *label, item)));
                 }
                 Item::Act(a, label) => {
                     let _ = sub.append(&MenuItem::with_id(a.id(), *label, true, accelerator(*a)));
@@ -142,11 +143,12 @@ pub fn sync_login(enabled: bool) {
     });
 }
 
-/// Keep Agent > Install/Uninstall Command Line Tool saying what a click would do.
-pub fn sync_cli(installed: bool) {
-    CLI_ITEM.with(|c| {
-        if let Some(item) = c.borrow().as_ref() {
-            item.set_text(crate::menu::label(Action::ToggleCli, "Install Command Line Tool", installed));
+/// Keep the Install/Uninstall titles in the Agent menu saying what a click would do.
+pub fn sync_toggles(cli_installed: bool, skill_installed: bool) {
+    TOGGLE_ITEMS.with(|t| {
+        for (action, base, item) in t.borrow().iter() {
+            let on = if *action == Action::ToggleCli { cli_installed } else { skill_installed };
+            item.set_text(crate::menu::label(*action, base, on));
         }
     });
 }
@@ -182,18 +184,9 @@ mod tests {
     #[test]
     fn other_actions_have_no_accelerator() {
         use Action::*;
-        for a in [
-            StartAll,
-            StopAll,
-            RestartAll,
-            ThemeSystem,
-            ThemeLight,
-            ThemeDark,
-            InstallSkill,
-            RemoveSkill,
-            CliHelp,
-            About,
-        ] {
+        for a in
+            [StartAll, StopAll, RestartAll, ThemeSystem, ThemeLight, ThemeDark, ToggleSkill, ToggleCli, CliHelp, About]
+        {
             assert!(accelerator(a).is_none(), "{a:?}");
         }
     }
@@ -242,10 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn sync_cli_with_no_item_is_a_noop() {
-        sync_cli(true);
-        sync_cli(false);
-        CLI_ITEM.with(|c| assert!(c.borrow().is_none()));
+    fn sync_toggles_with_no_items_is_a_noop() {
+        sync_toggles(true, false);
+        sync_toggles(false, true);
+        TOGGLE_ITEMS.with(|t| assert!(t.borrow().is_empty()));
     }
 
     #[test]
