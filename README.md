@@ -133,7 +133,7 @@ quarantine mark, so the first open needs one approval: System Settings > Privacy
 ### Installing without the warning
 
 Files fetched by `curl` or `gh` are never quarantined, so `packaging/macos/install.sh` downloads the
-latest `.dmg` that way, checks its SHA-256, and copies `Panidock.app` to /Applications (or ~/Applications when that is not writable):
+latest `.dmg` that way, checks its SHA-256, and copies `Panidock.app` to ~/Applications (set `APPLICATIONS=/Applications` for the system folder):
 
     gh auth login                                  # once; the repository is private
     sh packaging/macos/install.sh                  # or: sh packaging/macos/install.sh v0.1.1
