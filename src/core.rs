@@ -143,6 +143,8 @@ pub struct Core {
     pub login_enabled: bool,
     /// Whether `~/.local/bin/panidock` links to this binary.
     pub cli_installed: bool,
+    /// The background install of the command, until it reports back.
+    cli_job: Option<std::sync::mpsc::Receiver<(bool, String)>>,
 }
 
 impl Core {
@@ -170,6 +172,28 @@ impl Core {
         core
     }
 
+    /// Whether the command is being installed, so the window should keep asking for frames.
+    pub fn cli_busy(&self) -> bool {
+        self.cli_job.is_some()
+    }
+
+    /// Take the result of the background install, if it has finished.
+    pub fn poll_cli(&mut self) {
+        let Some(rx) = &self.cli_job else { return };
+        match rx.try_recv() {
+            Ok((installed, msg)) => {
+                self.cli_job = None;
+                self.cli_installed = installed;
+                self.say(msg);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.cli_job = None;
+                self.cli_installed = crate::clilink::is_installed();
+            }
+        }
+    }
+
     /// A `Core` with the same state as `new` but no disk, network or control-channel access.
     #[cfg(test)]
     pub(crate) fn for_test(config: Config) -> Self {
@@ -182,6 +206,7 @@ impl Core {
         Core {
             login_enabled: false,
             cli_installed: false,
+            cli_job: None,
             notice: None,
             shared,
             confirm_quit: false,
@@ -506,15 +531,21 @@ impl Core {
                 self.login_enabled = enabled;
                 self.say(msg);
             }
-            Action::InstallCli => {
-                let (installed, msg) = crate::clilink::install_message();
-                self.cli_installed = installed;
-                self.say(msg);
-            }
-            Action::RemoveCli => {
+            // One switch. Asking the login shell for its PATH takes seconds, so installing runs on
+            // its own thread; the switch shows the new state at once and `poll_cli` corrects it.
+            Action::ToggleCli if self.cli_job.is_some() => {}
+            Action::ToggleCli if self.cli_installed => {
                 let (installed, msg) = crate::clilink::remove_message();
                 self.cli_installed = installed;
                 self.say(msg);
+            }
+            Action::ToggleCli => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::clilink::install_message());
+                });
+                self.cli_job = Some(rx);
+                self.cli_installed = true;
             }
             Action::Import => self.import(),
             Action::ExportAll => self.export(None),
@@ -1382,23 +1413,55 @@ mod tests {
         assert_eq!(app.notice.as_ref().unwrap().0, "Panidock will no longer start at login");
     }
 
+    fn finish_cli(app: &mut Core) {
+        for _ in 0..400 {
+            app.poll_cli();
+            if !app.cli_busy() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the install did not finish");
+    }
+
     #[test]
-    fn install_and_remove_the_command_say_what_happened() {
+    fn the_command_switch_flips_at_once_and_installing_finishes_in_the_background() {
         let _g = lock();
         let _ = crate::clilink::remove();
         let mut app = app_of(vec![]);
-        assert!(!app.cli_installed);
+        assert!(!app.cli_installed && !app.cli_busy());
 
-        app.dispatch(Action::InstallCli);
+        app.dispatch(Action::ToggleCli);
+        assert!(app.cli_installed && app.cli_busy(), "shown as installed while the work goes on");
+        app.dispatch(Action::ToggleCli);
+        assert!(app.cli_installed && app.cli_busy(), "a second click while busy is ignored");
+        finish_cli(&mut app);
         assert!(app.cli_installed && crate::clilink::is_installed());
         assert!(app.notice.as_ref().unwrap().0.starts_with("The panidock command is ready"));
 
-        app.dispatch(Action::RemoveCli);
-        assert!(!app.cli_installed && !crate::clilink::is_installed());
+        app.dispatch(Action::ToggleCli);
+        assert!(!app.cli_installed && !crate::clilink::is_installed(), "removing does not wait");
         assert_eq!(app.notice.as_ref().unwrap().0, "The panidock command was removed");
 
-        app.dispatch(Action::RemoveCli);
-        assert_eq!(app.notice.as_ref().unwrap().0, "The panidock command was not installed");
+        // And it flips back on again.
+        app.dispatch(Action::ToggleCli);
+        finish_cli(&mut app);
+        assert!(app.cli_installed);
+        let _ = crate::clilink::remove();
+    }
+
+    #[test]
+    fn a_lost_install_job_falls_back_to_what_is_on_disk() {
+        let _g = lock();
+        let _ = crate::clilink::remove();
+        let mut app = app_of(vec![]);
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+        drop(tx);
+        app.cli_installed = true;
+        app.cli_job = Some(rx);
+        app.poll_cli();
+        assert!(!app.cli_busy() && !app.cli_installed, "nothing is installed, so the switch goes back");
+        app.poll_cli(); // nothing to poll
     }
 
     #[test]

@@ -18,8 +18,7 @@ pub enum Action {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
-    InstallCli,
-    RemoveCli,
+    ToggleCli,
     InstallSkill,
     RemoveSkill,
     CliHelp,
@@ -71,8 +70,7 @@ pub const MENUS: &[(&str, &[Item])] = &[
     (
         "Agent",
         &[
-            Item::Act(InstallCli, "Install Command Line Tool"),
-            Item::Act(RemoveCli, "Remove Command Line Tool"),
+            Item::Act(ToggleCli, "Install Command Line Tool"),
             Item::Sep,
             Item::Act(InstallSkill, "Install Claude Code Skill"),
             Item::Act(RemoveSkill, "Remove Claude Code Skill"),
@@ -80,6 +78,14 @@ pub const MENUS: &[(&str, &[Item])] = &[
     ),
     ("Help", &[Item::Act(CliHelp, "Command-Line Usage…"), Item::Act(About, "About Panidock")]),
 ];
+
+/// The menu title of an action, which for a switch depends on its state.
+pub fn label(action: Action, base: &'static str, cli_installed: bool) -> &'static str {
+    match action {
+        ToggleCli if cli_installed => "Uninstall Command Line Tool",
+        _ => base,
+    }
+}
 
 impl Action {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -97,8 +103,7 @@ impl Action {
             ThemeSystem => "theme-system",
             ThemeLight => "theme-light",
             ThemeDark => "theme-dark",
-            InstallCli => "cli-install",
-            RemoveCli => "cli-remove",
+            ToggleCli => "toggle-cli",
             InstallSkill => "skill-install",
             RemoveSkill => "skill-remove",
             CliHelp => "cli-help",
@@ -142,7 +147,7 @@ mod tests {
     use crate::testutil::lock;
     use std::collections::HashSet;
 
-    const ALL: [Action; 19] = [
+    const ALL: [Action; 18] = [
         NewCommand,
         Import,
         ExportAll,
@@ -155,8 +160,7 @@ mod tests {
         ThemeSystem,
         ThemeLight,
         ThemeDark,
-        InstallCli,
-        RemoveCli,
+        ToggleCli,
         InstallSkill,
         RemoveSkill,
         CliHelp,
@@ -199,6 +203,16 @@ mod tests {
             assert!(in_menus.contains(a.id()), "{a:?} missing from MENUS");
             assert_eq!(Action::from_id(a.id()), Some(a));
         }
+    }
+
+    #[test]
+    fn the_command_line_item_says_what_a_click_would_do() {
+        assert_eq!(label(ToggleCli, "Install Command Line Tool", false), "Install Command Line Tool");
+        assert_eq!(label(ToggleCli, "Install Command Line Tool", true), "Uninstall Command Line Tool");
+        // Other items keep their title whatever the state.
+        assert_eq!(label(Quit, "Quit Panidock", true), "Quit Panidock");
+        assert_eq!(ToggleCli.id(), "toggle-cli");
+        assert_eq!(Action::from_id("toggle-cli"), Some(ToggleCli));
     }
 
     #[test]

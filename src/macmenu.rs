@@ -13,6 +13,7 @@ thread_local! {
     /// Theme check items in system/light/dark order, kept to update the check mark.
     static THEME_ITEMS: RefCell<Vec<CheckMenuItem>> = const { RefCell::new(Vec::new()) };
     static LOGIN_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+    static CLI_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
 }
 
 fn accelerator(a: Action) -> Option<Accelerator> {
@@ -78,6 +79,11 @@ pub fn install(wake: impl Fn() + Send + Sync + 'static) {
                     let _ = sub.append(&check);
                     LOGIN_ITEM.with(|l| *l.borrow_mut() = Some(check));
                 }
+                Item::Act(Action::ToggleCli, label) => {
+                    let item = MenuItem::with_id(Action::ToggleCli.id(), *label, true, None);
+                    let _ = sub.append(&item);
+                    CLI_ITEM.with(|c| *c.borrow_mut() = Some(item));
+                }
                 Item::Act(a, label) => {
                     let _ = sub.append(&MenuItem::with_id(a.id(), *label, true, accelerator(*a)));
                 }
@@ -132,6 +138,15 @@ pub fn sync_login(enabled: bool) {
     LOGIN_ITEM.with(|l| {
         if let Some(item) = l.borrow().as_ref() {
             item.set_checked(enabled);
+        }
+    });
+}
+
+/// Keep Agent > Install/Uninstall Command Line Tool saying what a click would do.
+pub fn sync_cli(installed: bool) {
+    CLI_ITEM.with(|c| {
+        if let Some(item) = c.borrow().as_ref() {
+            item.set_text(crate::menu::label(Action::ToggleCli, "Install Command Line Tool", installed));
         }
     });
 }
@@ -224,6 +239,13 @@ mod tests {
         sync_login(true);
         sync_login(false);
         LOGIN_ITEM.with(|l| assert!(l.borrow().is_none()));
+    }
+
+    #[test]
+    fn sync_cli_with_no_item_is_a_noop() {
+        sync_cli(true);
+        sync_cli(false);
+        CLI_ITEM.with(|c| assert!(c.borrow().is_none()));
     }
 
     #[test]

@@ -533,6 +533,10 @@ impl Gui {
             }
         }
         self.core.sync_control();
+        self.core.poll_cli();
+        if self.core.cli_busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         for action in menu::drain() {
             self.dispatch(ctx, action);
         }
@@ -540,6 +544,7 @@ impl Gui {
         {
             crate::macmenu::sync_theme(self.core.config.theme);
             crate::macmenu::sync_login(self.core.login_enabled);
+            crate::macmenu::sync_cli(self.core.cli_installed);
             // The macOS menu, Cmd+Q and the Dock quit without a window close; macquit blocks those.
             if crate::macquit::REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let effect = self.core.quit_blocked();
@@ -622,6 +627,7 @@ impl Gui {
                                         (None, Action::ToggleLogin) => self.core.login_enabled,
                                         _ => false,
                                     };
+                                    let label = menu::label(*a, label, self.core.cli_installed);
                                     let r = ui.add(MenuItem::new(label).checked(checked));
                                     record(label, r.rect);
                                     if r.clicked {
@@ -1013,7 +1019,7 @@ impl Gui {
                     let r = ui.toggle(&mut cli, "Use the panidock command in Terminal");
                     record("Command line tool", r.rect);
                     if r.changed {
-                        queue.push(if cli { Action::InstallCli } else { Action::RemoveCli });
+                        queue.push(Action::ToggleCli);
                     }
                     ui.secondary(
                         "Links ~/.local/bin/panidock to this app, so you can run panidock status, start, stop and logs from any shell (and let agents do the same).",
@@ -2256,6 +2262,14 @@ mod tests {
         assert!(!r.gui.core.cli_installed);
         r.click_on("Command line tool");
         r.idle(3);
+        assert!(r.gui.core.cli_installed, "the switch is on as soon as it is clicked");
+        for _ in 0..400 {
+            if !r.gui.core.cli_busy() {
+                break;
+            }
+            r.idle(2);
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(r.gui.core.cli_installed && crate::clilink::is_installed());
         r.click_on("Command line tool");
         r.idle(3);
@@ -2484,6 +2498,46 @@ mod tests {
     }
 
     /// Renders the window to a PNG for a look at it: `cargo test shot -- --ignored`.
+    /// Not a check: prints how long a frame takes with a realistic window (GPU included).
+    #[test]
+    #[ignore = "timing only; needs a GPU"]
+    fn perf() {
+        use rust_glass::headless::Headless;
+        let _g = lock();
+        let n = std::env::var("PERF_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize);
+        let mut gui = Gui::for_test(cfg((0..n)
+            .map(|i| ent(&format!("tunnel {i}"), "yes line | head -n 4000; sleep 60", "g"))
+            .collect()));
+        gui.core.act(Act::Start(0));
+        std::thread::sleep(Duration::from_millis(800));
+        gui.core.selected = Some(0);
+        let mut h = Headless::new(980, 680, 2.0).expect("gpu");
+        gui.setup(&mut h.ctx);
+        h.settle(&mut gui, 1.0);
+        let t = std::time::Instant::now();
+        let frames = 120;
+        for i in 0..frames {
+            h.step(&mut gui, 1.0 / 60.0, &[Event::PointerMoved(vec2(100.0 + i as f32, 200.0))]);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!("PERF rows={n} {ms:.2} ms/frame");
+        let time = |what: &str, n: u32, mut f: Box<dyn FnMut() + '_>| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            eprintln!("PERF {what}: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        };
+        time("sync_control", 200, Box::new(|| gui.core.sync_control()));
+        time("select", 50, Box::new(|| gui.core.act(Act::Select(1))));
+        let t = std::time::Instant::now();
+        gui.core.act(Act::Start(1));
+        eprintln!("PERF start: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let t = std::time::Instant::now();
+        gui.core.act(Act::Stop(1));
+        eprintln!("PERF stop: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
     #[test]
     #[ignore]
     fn shot() {
