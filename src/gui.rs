@@ -10,11 +10,13 @@ use crate::model::{self, MAX_TEXT, MIN_SOLID, MIN_TEXT};
 use crate::runner::{Proc, Status, Stream};
 use rust_glass::accessibility::Role;
 use rust_glass::context::{Cursor, HostCommand};
+use rust_glass::geometry::smoothstep;
+use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::text::TextLayout;
 use rust_glass::widgets::popup::popup;
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
-use rust_glass::{Painter, Waker};
+use rust_glass::{Color, Corner, Glass, Order, Painter, Rect, Sense, Waker};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -342,25 +344,62 @@ fn dialog_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
 
 /// A question with Cancel and a confirming button. Returns true when confirmed; `open` is
 /// cleared on either answer and on Escape.
-/// A centered dialog, drawn only while it is open. rust-glass's own `modal` also animates the close,
-/// and in that phase its focus blur grows instead of fading: a blurred rectangle shows over the
-/// window and then vanishes. So a closed dialog is simply not drawn, and every opening gets a fresh
-/// id, which makes the opening animation start from nothing again.
+/// A centered glass dialog that scales and fades in and out. It follows rust-glass's `modal`, with a
+/// different way out: there the panel grows to 1.16 times its size while its content has already
+/// faded, which leaves an empty blurred rectangle on screen that then vanishes. Here the panel shrinks
+/// a little and dissolves together with its content.
 fn dialog(ctx: &mut Context, name: &'static str, open: &mut bool, width: f32, f: impl FnOnce(&mut Ui)) {
     #[derive(Clone, Copy, Default)]
-    struct Opening {
-        count: u32,
-        shown: bool,
+    struct State {
+        t: Spring,
+        height: f32,
+        init: bool,
     }
-    let key = Id::new(("dialog", name));
-    let mut state: Opening = ctx.get(key);
-    if *open != state.shown {
-        state.shown = *open;
-        state.count += u32::from(*open);
-        ctx.set(key, state);
+    let id = Id::new(("dialog", name));
+    let mut s: State = ctx.get(id);
+    if !s.init {
+        s.t = Spring::new(0.0);
+        s.init = true;
     }
-    if *open {
-        modal(ctx, Id::new((name, state.count)), open, width, f);
+    let tune = if *open { Tuning::new(0.42, 0.72) } else { Tuning::new(0.28, 1.0) };
+    if s.t.step(f32::from(u8::from(*open)), ctx.tuning(tune), ctx.dt) {
+        ctx.request_repaint();
+    }
+    let t = s.t.value;
+    if t < 0.004 && !*open {
+        ctx.set(id, s);
+        return;
+    }
+    let k = t.clamp(0.0, 1.0);
+    let layer = ctx.layer(id, Order::Modal);
+    let screen = ctx.screen;
+    ctx.interact(id.with("dim"), screen, Rect::EVERYTHING, layer, Sense::Click);
+    let height = s.height.max(80.0);
+    let scale = if *open { 1.16 + (1.0 - 1.16) * t } else { 0.96 + (1.0 - 0.96) * t };
+    let r = Rect::from_center_size(screen.center(), vec2(width, height) * scale);
+    let (panel, content) =
+        if *open { (k, smoothstep(0.35, 1.0, k)) } else { (smoothstep(0.1, 0.6, k), smoothstep(0.25, 0.8, k)) };
+    let mut glass = Glass::new(r, Corner::Radius(30.0), ctx.theme.thick).presence(panel);
+    glass.material.blur *= 1.4;
+    let backdrop = ctx.prepare_glass(id, &mut glass, false);
+    let mut painter = ctx.painter(layer, screen.expand(64.0));
+    painter.fill(screen.expand(64.0), 0.0, Color::black(0.28 * k));
+    painter.glass(&glass);
+    let inner = Rect::from_center_size(screen.center(), vec2(width, height)).shrink(20.0);
+    let mut ui = Ui::new(ctx, layer, id, inner);
+    ui.max_rect.max.y = 1.0e5;
+    ui.opacity = content;
+    ui.surface = backdrop.surface();
+    ui.enabled = *open;
+    f(&mut ui);
+    let used = ui.used().height() + 40.0;
+    if (used - s.height).abs() > 0.5 {
+        s.height = used;
+        ctx.request_relayout();
+    }
+    ctx.set(id, s);
+    if *open && ctx.input.take_key(Key::Escape) {
+        *open = false;
     }
 }
 
@@ -2195,24 +2234,24 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_dialog_is_not_drawn_at_all_and_opens_again_afterwards() {
+    fn a_dialog_fades_out_and_is_gone_afterwards_and_opens_again() {
         let _g = lock();
         let mut r = Rig::new(vec![sleeper("a", "")]);
         r.click_on("Settings");
         r.idle(25);
         assert!(r.has("Done"), "drawn while open");
         r.click_on("Done");
-        r.idle(1);
-        // rust-glass would keep animating a closing panel (and a blur over the window) for a
-        // quarter of a second; nothing of it may be left.
-        assert!(!r.gui.core.show_settings && !r.has("Done") && !r.gui.modal_open());
+        assert!(!r.gui.core.show_settings && !r.gui.modal_open());
+        r.idle(2);
+        assert!(r.has("Done"), "still on screen, fading, a moment after the click");
+        r.idle(60);
+        assert!(!r.has("Done"), "nothing of it is left once the fade is over");
 
-        r.idle(30);
         r.click_on("Settings");
         r.idle(25);
-        assert!(r.has("Done"), "and drawn again at the next opening");
+        assert!(r.has("Done"), "and it opens again");
         r.key(Key::Escape);
-        r.idle(1);
+        r.idle(60);
         assert!(!r.gui.core.show_settings && !r.has("Done"));
     }
 
