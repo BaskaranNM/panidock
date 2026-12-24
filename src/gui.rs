@@ -342,6 +342,28 @@ fn dialog_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
 
 /// A question with Cancel and a confirming button. Returns true when confirmed; `open` is
 /// cleared on either answer and on Escape.
+/// A centered dialog, drawn only while it is open. rust-glass's own `modal` also animates the close,
+/// and in that phase its focus blur grows instead of fading: a blurred rectangle shows over the
+/// window and then vanishes. So a closed dialog is simply not drawn, and every opening gets a fresh
+/// id, which makes the opening animation start from nothing again.
+fn dialog(ctx: &mut Context, name: &'static str, open: &mut bool, width: f32, f: impl FnOnce(&mut Ui)) {
+    #[derive(Clone, Copy, Default)]
+    struct Opening {
+        count: u32,
+        shown: bool,
+    }
+    let key = Id::new(("dialog", name));
+    let mut state: Opening = ctx.get(key);
+    if *open != state.shown {
+        state.shown = *open;
+        state.count += u32::from(*open);
+        ctx.set(key, state);
+    }
+    if *open {
+        modal(ctx, Id::new((name, state.count)), open, width, f);
+    }
+}
+
 fn confirm_dialog(
     ctx: &mut Context,
     id: &'static str,
@@ -351,7 +373,7 @@ fn confirm_dialog(
     confirm: &str,
 ) -> bool {
     let (mut ok, mut cancel) = (false, false);
-    modal(ctx, Id::new(id), open, 400.0, |ui| {
+    dialog(ctx, id, open, 400.0, |ui| {
         ui.subheading(title);
         let color = ui.surface.secondary_color();
         let style = TextStyle::new(ui.ctx.theme.body_size).wrap(ui.available_width());
@@ -756,7 +778,7 @@ impl Gui {
         let mut open = self.core.editing.is_some();
         let (mut save, mut ok) = (false, false);
         let core = &mut self.core;
-        modal(ctx, Id::new("edit"), &mut open, 520.0, |ui| {
+        dialog(ctx, "edit", &mut open, 520.0, |ui| {
             let Some(ed) = core.editing.as_mut() else { return };
             let title = if ed.is_new { "Add command" } else { "Edit command" };
             ui.subheading(title);
@@ -825,7 +847,7 @@ impl Gui {
         let mut open = self.core.env_edit.is_some();
         let (mut save, mut cancel) = (false, false);
         let core = &mut self.core;
-        modal(ctx, Id::new("env"), &mut open, 520.0, |ui| {
+        dialog(ctx, "env", &mut open, 520.0, |ui| {
             let Some(draft) = core.env_edit.as_mut() else { return };
             let (title, who) = match &draft.scope {
                 EnvScope::All => ("Environment for all commands".to_string(), "every command".to_string()),
@@ -862,7 +884,7 @@ impl Gui {
         let mut open = self.core.renaming.is_some();
         let (mut ok, mut cancel) = (false, false);
         let core = &mut self.core;
-        modal(ctx, Id::new("rename"), &mut open, 420.0, |ui| {
+        dialog(ctx, "rename", &mut open, 420.0, |ui| {
             let Some((old, new)) = core.renaming.as_mut() else { return };
             ui.subheading("Rename group");
             ui.secondary(&format!("New name for “{old}”"));
@@ -947,7 +969,7 @@ impl Gui {
         let dark = self.dark();
         let height = (ctx.screen.height() - 170.0).clamp(240.0, 560.0);
         let app = &mut self.core.config.appearance;
-        modal(ctx, Id::new("settings"), &mut open, 580.0, |ui| {
+        dialog(ctx, "settings", &mut open, 580.0, |ui| {
             ui.subheading("Settings");
             ScrollArea::new().id("settings").height(height).show(ui, |ui| {
                 section(ui, "General", |ui| {
@@ -1067,7 +1089,7 @@ impl Gui {
     fn about_dialog(&mut self, ctx: &mut Context) {
         let mut open = self.core.show_about;
         let mut close = false;
-        modal(ctx, Id::new("about"), &mut open, 420.0, |ui| {
+        dialog(ctx, "about", &mut open, 420.0, |ui| {
             ui.subheading("Panidock");
             ui.secondary(&format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.space(6.0);
@@ -1086,7 +1108,7 @@ impl Gui {
     fn cli_dialog(&mut self, ctx: &mut Context) {
         let mut open = self.core.show_cli;
         let mut close = false;
-        modal(ctx, Id::new("cli"), &mut open, 620.0, |ui| {
+        dialog(ctx, "cli", &mut open, 620.0, |ui| {
             ui.subheading("Command-line usage");
             ui.secondary("Agents and scripts control this app through the same binary.");
             ui.space(6.0);
@@ -2170,6 +2192,28 @@ mod tests {
         r.frame(&[Event::PointerMoved(vec2(490.0, 300.0))]);
         r.frame(&[Event::Scroll(vec2(0.0, -3000.0))]);
         r.idle(40);
+    }
+
+    #[test]
+    fn a_closed_dialog_is_not_drawn_at_all_and_opens_again_afterwards() {
+        let _g = lock();
+        let mut r = Rig::new(vec![sleeper("a", "")]);
+        r.click_on("Settings");
+        r.idle(25);
+        assert!(r.has("Done"), "drawn while open");
+        r.click_on("Done");
+        r.idle(1);
+        // rust-glass would keep animating a closing panel (and a blur over the window) for a
+        // quarter of a second; nothing of it may be left.
+        assert!(!r.gui.core.show_settings && !r.has("Done") && !r.gui.modal_open());
+
+        r.idle(30);
+        r.click_on("Settings");
+        r.idle(25);
+        assert!(r.has("Done"), "and drawn again at the next opening");
+        r.key(Key::Escape);
+        r.idle(1);
+        assert!(!r.gui.core.show_settings && !r.has("Done"));
     }
 
     #[test]
