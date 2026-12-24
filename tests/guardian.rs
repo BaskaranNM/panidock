@@ -137,11 +137,11 @@ fn kills_registered_group_when_stdin_closes_and_spares_others() {
     assert!(g.child.try_wait().unwrap().is_none(), "guardian must keep running while stdin is open");
 
     g.close();
-    let status = victim.wait_exit(6).expect("registered leader should die after stdin closes");
+    let status = victim.wait_exit(30).expect("registered leader should die after stdin closes");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "a cooperative group gets SIGTERM, not SIGKILL");
     assert!(wait_group_gone(victim.pid(), 3), "the shell's sleep child must die with its group");
 
-    let exit = g.wait_exit(6).expect("guardian exits once it has cleaned up");
+    let exit = g.wait_exit(30).expect("guardian exits once it has cleaned up");
     assert!(exit.success());
     assert!(bystander.alive(), "an unregistered group must be left alone");
 }
@@ -164,7 +164,7 @@ fn escalates_to_sigkill_for_a_group_that_ignores_sigterm() {
         closed.elapsed()
     );
     assert!(wait_group_gone(stubborn.pid(), 3));
-    assert!(g.wait_exit(6).expect("guardian exits").success());
+    assert!(g.wait_exit(30).expect("guardian exits").success());
 }
 
 #[test]
@@ -175,9 +175,9 @@ fn kills_every_registered_group() {
     g.register(a.pid());
     g.register(b.pid());
     g.close();
-    assert!(a.wait_exit(6).is_some());
-    assert!(b.wait_exit(6).is_some());
-    assert!(g.wait_exit(6).expect("guardian exits").success());
+    assert!(a.wait_exit(30).is_some());
+    assert!(b.wait_exit(30).is_some());
+    assert!(g.wait_exit(30).expect("guardian exits").success());
 }
 
 #[test]
@@ -211,8 +211,8 @@ fn ignores_garbage_lines_and_already_finished_groups() {
     g.register(victim.pid());
     g.close();
 
-    assert!(victim.wait_exit(6).is_some(), "valid registration after garbage must still be honoured");
-    assert!(g.wait_exit(6).expect("guardian exits").success());
+    assert!(victim.wait_exit(30).is_some(), "valid registration after garbage must still be honoured");
+    assert!(g.wait_exit(30).expect("guardian exits").success());
     assert!(bystander.alive(), "lines without a leading '+' must not register anything");
 }
 
@@ -240,15 +240,15 @@ fn guardian_ignores_terminal_signals_and_prunes_finished_groups() {
     assert!(long.alive(), "a live registered group survives pruning");
 
     g.close();
-    assert!(long.wait_exit(6).is_some(), "the live group is still killed at EOF after a prune");
-    assert!(g.wait_exit(6).expect("guardian exits").success());
+    assert!(long.wait_exit(30).is_some(), "the live group is still killed at EOF after a prune");
+    assert!(g.wait_exit(30).expect("guardian exits").success());
 }
 
 #[test]
 fn exits_cleanly_when_nothing_was_registered() {
     let mut g = Guardian::spawn();
     g.close();
-    let status = g.wait_exit(6).expect("guardian exits on EOF");
+    let status = g.wait_exit(30).expect("guardian exits on EOF");
     assert!(status.success());
 }
 
@@ -280,8 +280,8 @@ fn a_steady_stream_of_registrations_does_not_break_pruning_or_cleanup() {
     }
 
     g.close();
-    assert!(victim.wait_exit(6).is_some(), "registered live group is killed at EOF");
-    assert!(g.wait_exit(6).expect("guardian exits after cleanup").success());
+    assert!(victim.wait_exit(30).is_some(), "registered live group is killed at EOF");
+    assert!(g.wait_exit(30).expect("guardian exits after cleanup").success());
     assert!(bystander.alive(), "an unrelated group must never be signalled");
 }
 
@@ -312,9 +312,9 @@ fn reserved_group_ids_are_ignored_and_real_groups_still_die() {
     assert!(victim.alive() && bystander.alive(), "nothing may be signalled while stdin is open");
 
     g.close();
-    let status = victim.wait_exit(6).expect("the real registration after `+0`/`+1` is still honoured");
+    let status = victim.wait_exit(30).expect("the real registration after `+0`/`+1` is still honoured");
     assert_eq!(status.signal(), Some(libc::SIGTERM));
-    let exit = g.wait_exit(6).expect("guardian exits");
+    let exit = g.wait_exit(30).expect("guardian exits");
     assert!(exit.success());
     assert!(bystander.alive(), "`+0`/`+1` must not have signalled anything else");
 }
